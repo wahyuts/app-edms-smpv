@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto');
 
 const digest = (value) => createHash('sha256').update(value).digest('hex');
+const retiredDeleteIdentity = (project, doc, request) => `delete-retired:${digest(JSON.stringify([project, doc, request]))}`;
 const serialize = (value) => JSON.stringify(value);
 const namespace = (descriptor) => {
   const encoded = serialize(descriptor);
@@ -23,4 +24,4 @@ const isCancelledDelete = operation => {
   return value?.reservationRecovery?.state === 'CANCELLED_BEFORE_IO';
 };
 
-module.exports = { digest, serialize, namespace, r2Namespace, sameNamespace, pending, isCancelledDelete };
+module.exports = { digest, retiredDeleteIdentity, serialize, namespace, r2Namespace, sameNamespace, pending, isCancelledDelete };

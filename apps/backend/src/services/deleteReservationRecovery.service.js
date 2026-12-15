@@ -134,14 +134,16 @@ const createRecovery = ({ pool, storage, namespace, targets, target, repository 
         const [actor] = await rows(c, `SELECT u.id,u.full_name,u.department_name_snapshot FROM users u JOIN project_memberships m ON m.user_id=u.id JOIN projects p ON p.id=m.project_id WHERE u.id=? AND m.project_id=? AND m.official_role='Admin' AND m.status='Active' AND u.status='Active' AND p.status='Active' FOR UPDATE`, [actorUserId, item.projectId]);
         if (!actor?.full_name) throw pending('RECOVERY_ADMIN_REQUIRED');
         const marker = { state: 'CANCELLED_BEFORE_IO', operationId: item.operationId, approvalDigest, actorUserId,
+          reopenedGeneration: (BigInt(item.generation) + 1n).toString(), confirmation: randomUUID(),
           recoveredAt: new Date(now()).toISOString(), snapshotDigest: item.snapshotDigest };
         const [saved] = await c.execute(`UPDATE document_delete_operations SET pending_metadata=JSON_SET(COALESCE(pending_metadata,'{}'),'$.reservationRecovery',CAST(? AS JSON)),updated_at=UTC_TIMESTAMP(3) WHERE id=? AND status='QUIESCENCE_CONFIRMED'`, [JSON.stringify(marker), item.operationId]);
         if (saved.affectedRows !== 1) throw pending('RECOVERY_OPERATION_CHANGED');
         const [opened] = await c.execute(`UPDATE document_admission_coordinators SET gate_state='OPEN',delete_operation_id=NULL,generation=generation+1,updated_at=UTC_TIMESTAMP(3) WHERE project_id=? AND document_id=? AND gate_state='CLOSED' AND delete_operation_id=? AND generation=?`, [item.projectId, item.documentId, item.operationId, item.generation]);
         if (opened.affectedRows !== 1) throw pending('RECOVERY_GATE_CHANGED');
+        const { confirmation: retryConfirmation, ...auditMarker } = marker;
         await c.execute(`INSERT INTO audit_trail (id,identity_key,project_id,actor_user_id,actor_name,department,official_role,action,business_event,detail,resource_type,resource_id,reference,metadata,occurred_at) VALUES (?,?,?,?,?,?,'Admin','Delete Reservation Cancelled','Staging Document Recovery','Reservation cancelled before storage deletion.','Document',?,?,?,UTC_TIMESTAMP(3))`,
           [randomUUID(), `reservation-recovery:${digest(item.operationId)}`, item.projectId, actor.id, actor.full_name, actor.department_name_snapshot,
-            item.documentId, item.documentNumber, JSON.stringify(marker)]);
+            item.documentId, item.documentNumber, JSON.stringify(auditMarker)]);
       }
       return { status: 'RECOVERED', operationIds: current.map(item => item.operationId) };
     }, { write: true });

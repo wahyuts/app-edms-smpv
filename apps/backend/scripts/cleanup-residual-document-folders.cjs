@@ -43,7 +43,8 @@ const main = async () => {
       || (db.serverPort && Number(db.serverPort) !== Number(identity.port))
       || (db.dataDirectory && path.resolve(db.dataDirectory).toLowerCase() !== path.resolve(identity.dataDirectory).toLowerCase())) throw new Error('Identitas database tidak sesuai.');
     const target = { environment: config.environment, host: db.host, connectionPort: Number(db.port), ...identity };
-    const service = createResidualCleanup({ namespaces, coordination: require('../src/repositories/documentGate.repository') });
+    const service = createResidualCleanup({ namespaces, coordination: require('../src/repositories/documentGate.repository'),
+      folderProtocol: require('../src/services/documentFolderOwnership.service') });
     let report;
     if (options.apply) {
       const approved = JSON.parse(await fs.readFile(options['approved-report'], 'utf8'));

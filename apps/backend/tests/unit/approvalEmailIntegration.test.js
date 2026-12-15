@@ -76,7 +76,8 @@ const fixture = (options = {}) => {
     ['repositories/fileAccess.repository.js', {
       async findActiveDocumentFile() { return null; }, async insertWorkflowAttachment() { trace.push('ATTACHMENT'); },
     }],
-    ['services/storage.service.js', { async finalize() { trace.push('FINALIZE'); }, async delete() { assert.fail('No storage compensation expected'); } }],
+    ['services/storage.service.js', { async resolveDocumentWritePrefix() { return 'projects/0001/documents/PFD-1/'; },
+      async finalize() { trace.push('FINALIZE'); }, async delete() { assert.fail('No storage compensation expected'); } }],
     ['services/upload.service.js', {
       async assertTemporaryUploadConsumable() { return { storageKey: 'temporary/test', originalFileName: 'Attachment.pdf', extension: 'pdf', mimeType: 'application/pdf', fileSize: 100 }; },
       async consumeTemporaryUploadMetadata() { trace.push('CONSUME'); return 1; }, async discardTemporaryUpload() {},

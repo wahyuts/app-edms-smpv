@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+require('../helpers/offlineRuntimeConfig.cjs')();
 const express = require('express');
 const cookieParser = require('cookie-parser');
 const { pool } = require('../../src/config/database');
@@ -14,6 +15,7 @@ const documents = require('../../src/services/document.service');
 const revisions = require('../../src/services/revision.service');
 const uploads = require('../../src/services/upload.service');
 const storage = require('../../src/services/storage.service');
+const admission = require('../../src/services/documentAdmission.service');
 const notifications = require('../../src/services/notification.service');
 const sla = require('../../src/services/slaNotificationProducer.service');
 const audit = require('../../src/services/audit.service');
@@ -55,8 +57,9 @@ const fixture = (t, options = {}) => {
     role && projectId === 'PRJ-1' ? { id: 'MEM-1', officialRole: role, userId: '1', projectId,
       username: Object.hasOwn(options, 'username') ? options.username : 'synthetic-uploader',
       userName: options.noFullName ? '' : 'Authoritative Full Name' } : null);
-  t.mock.method(projects, 'findProjectById', async () => ({ id: 'PRJ-1', status: options.projectStatus || 'Active' }));
+  t.mock.method(projects, 'findProjectById', async () => ({ id: 'PRJ-1', projectCode: doc.projectCode, status: options.projectStatus || 'Active' }));
   t.mock.method(repo, 'findDocumentRegisterById', async () => structuredClone(doc));
+  t.mock.method(storage, 'resolveDocumentWritePrefix', async () => `projects/${doc.projectCode}/documents/${doc.documentNumber}/`);
   require('../helpers/documentCoordinationMock')(t, repo, () => doc);
   t.mock.method(repo, 'completeStoredFileProvenance', async () => {
     assert.ok(records.files.length);
@@ -92,6 +95,7 @@ const fixture = (t, options = {}) => {
   t.mock.method(repo, 'runInTransaction', (callback) => {
     const run = async () => {
     const before = structuredClone({ doc, records });
+    admission.noteDbOutcome('IN_PROGRESS');
     try {
       await callback({ transaction: true, async execute(sql, values) {
         assert.match(sql, /INSERT INTO document_revisions/);
@@ -103,9 +107,11 @@ const fixture = (t, options = {}) => {
         return [{ affectedRows: 1 }];
       } });
       if (options.commitFailure) throw new Error('commit failed');
+      admission.noteDbOutcome('COMMITTED');
     } catch (error) {
       doc = before.doc;
       Object.assign(records, before.records);
+      admission.noteDbOutcome('ROLLED_BACK');
       throw error;
     }
     };

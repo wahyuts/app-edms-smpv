@@ -8,9 +8,15 @@ const admission = require('./documentAdmission.service');
 const { validateStorageKey, validateProjectCode, validateDocumentCode } = require('../validators/storage.validator');
 
 const activeDriver = createStorageDriver();
-const track = (type, sourceKey, destinationKey, callback) => admission.trackIo({
-  type, sourceKey, destinationKey, provider: activeDriver.name, requiresWriter: type !== 'DELETE_TEMPORARY',
-}, callback);
+const folderOwnership = () => require('./documentFolderOwnership.service')
+  .createOwnership(require('../config/documentCoordinationDatabase').pool, activeDriver);
+const resolveDocumentWritePrefix = (scope) => folderOwnership().prefixFor(scope);
+const track = (type, sourceKey, destinationKey, callback) => {
+  const step = { type, sourceKey, destinationKey, provider: activeDriver.name, requiresWriter: type !== 'DELETE_TEMPORARY' };
+  if (![sourceKey, destinationKey].some(key => key?.startsWith('projects/'))) return admission.trackIo(step, callback);
+  return admission.withContinuation(() => folderOwnership().withWrite(admission.current(), sourceKey, destinationKey,
+    folderClaim => admission.trackIo({ ...step, folderClaim }, callback), type));
+};
 
 const normalizeKey = (storageKey, fieldName) => {
   return validateStorageKey(storageKey, fieldName);
@@ -248,6 +254,8 @@ const inspectDocumentFolders = (prefix, boundNamespace) => activeDriver.inspectD
 const cleanupDocumentFolders = (plan) => activeDriver.cleanupDocumentFolders(plan);
 
 module.exports = {
+  resolveDocumentWritePrefix,
+  documentFolderProtocol: () => require('./documentFolderOwnership.service'),
   captureNamespace,
   deleteOwnedExact,
   inspectOwnedExact,

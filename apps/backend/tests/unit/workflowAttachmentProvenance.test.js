@@ -6,10 +6,12 @@ const vm = require('node:vm');
 const { digest, namespace } = require('../../src/utils/storageNamespace');
 const { bindNewFile, completeNewFile } = require('../../src/repositories/storageNamespace.repository');
 
-for (const failure of [null, 'inspection', 'binding', 'capture']) test(`actual attachment upload provenance: ${failure || 'success'}`, async () => {
+for (const failure of [null, 'inspection', 'binding', 'capture', 'commit']) test(`actual attachment upload provenance: ${failure || 'success'}`, async () => {
   const ns = namespace({ version: 1, provider: 'local', root: 'D:/synthetic', device: '1', inode: '2', birthtime: 3 });
   const state = { file: null, binding: null, attachment: false }; const trace = []; const objects = new Set();
+  const writer = { dbOutcome: 'NOT_STARTED' };
   const storage = {
+    resolveDocumentWritePrefix: async () => 'projects/TEST/documents/PFD-TEST/',
     captureNamespace: async () => { if (failure === 'capture') throw new Error('capture failed'); return ns; },
     finalize: async (source, key) => { objects.add(key); trace.push('finalize'); },
     delete: async (key) => { objects.delete(key); trace.push('compensate'); },
@@ -37,8 +39,11 @@ for (const failure of [null, 'inspection', 'binding', 'capture']) test(`actual a
   const documents = {
     runInTransaction: async (callback) => {
       const before = structuredClone(state);
-      try { await callback(connection); trace.push('commit'); }
-      catch (error) { Object.assign(state, before); trace.push('rollback'); throw error; }
+      writer.dbOutcome = 'IN_PROGRESS';
+      try { await callback(connection); }
+      catch (error) { Object.assign(state, before); trace.push('rollback'); writer.dbOutcome = 'ROLLED_BACK'; throw error; }
+      if (failure === 'commit') { writer.dbOutcome = 'UNKNOWN'; throw new Error('commit acknowledgement lost'); }
+      writer.dbOutcome = 'COMMITTED'; trace.push('commit');
     },
     insertStoredFile: async (c, value) => {
       state.file = { file_id: value.fileId, storage_key: value.storageKey, file_size: value.fileSize, checksum: value.checksum };
@@ -60,7 +65,7 @@ for (const failure of [null, 'inspection', 'binding', 'capture']) test(`actual a
     './upload.service': { assertTemporaryUploadConsumable: async () => ({ originalFileName: 'fixture.pdf', extension: 'pdf',
       mimeType: 'application/pdf', fileSize: 7, checksum: digest('fixture'), storageKey: 'temporary/test.pdf' }),
     consumeTemporaryUploadMetadata: async () => 1 },
-    './documentAdmission.service': { documentWriter: (handler) => handler },
+    './documentAdmission.service': { documentWriter: (handler) => handler, current: () => writer },
   };
   const safe = {
     '../constants/document.constants': require('../../src/constants/document.constants'),
@@ -74,7 +79,13 @@ for (const failure of [null, 'inspection', 'binding', 'capture']) test(`actual a
       assert.ok(Object.hasOwn(mocks, key) || Object.hasOwn(safe, key), key); return mocks[key] || safe[key];
     } });
   const invoke = () => module.exports.uploadWorkflowAttachment({ actorUserId: 1, documentId: 'DOCUMENT', payload: { commentId: 'COMMENT', temporaryFileId: 'TEMP' } });
-  if (failure) {
+  if (failure === 'commit') {
+    await assert.rejects(invoke(), /commit acknowledgement lost/);
+    assert.equal(objects.size, 1);
+    assert.equal(state.attachment, true);
+    assert.ok(!trace.includes('compensate'));
+    assert.ok(!trace.includes('audit'));
+  } else if (failure) {
     await assert.rejects(invoke(), new RegExp(`${failure} failed`));
     assert.equal(state.file, null); assert.equal(state.binding, null); assert.equal(state.attachment, false);
     assert.equal(objects.size, 0); assert.ok(!trace.includes('commit')); assert.ok(!trace.includes('audit'));

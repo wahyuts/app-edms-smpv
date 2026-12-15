@@ -126,9 +126,11 @@ public sealed class WindowsExactFile : IDisposable
         var drive = new DriveInfo(Path.GetPathRoot(root));
         if (drive.DriveType != DriveType.Fixed || drive.DriveFormat != "NTFS") throw Reject("LOCAL_FILESYSTEM_UNSUPPORTED");
         if (String.IsNullOrEmpty(key)) throw Reject("STORAGE_INVALID_KEY");
-        foreach (string part in key.Split('/')) {
-            if (!System.Text.RegularExpressions.Regex.IsMatch(part, @"^[A-Za-z0-9_-][A-Za-z0-9._-]*$") ||
-                part.EndsWith(".") || System.Text.RegularExpressions.Regex.IsMatch(part, @"^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)"))
+        string[] parts = key.Split('/');
+        for (int index = 0; index < parts.Length; index++) {
+            string part = parts[index];
+            bool documentFolder = index == 3 && parts[0] == "projects" && parts[2] == "documents";
+            if (!IsSafeKeyComponent(part, documentFolder))
                 throw Reject("STORAGE_INVALID_KEY");
         }
         string cursor = Path.GetPathRoot(root);
@@ -139,7 +141,6 @@ public sealed class WindowsExactFile : IDisposable
             rootHandle = OpenDirectory(cursor, false);
         }
         RootIdentity = IdentityOf(Inspect(rootHandle, root, true));
-        string[] parts = key.Split('/');
         for (int i = 0; i < parts.Length - 1; i++) {
             cursor = Path.Combine(cursor, parts[i]);
             try { OpenDirectory(cursor, false); }
@@ -167,6 +168,24 @@ public sealed class WindowsExactFile : IDisposable
         stream = new FileStream(file, FileAccess.Read);
         using (var hash = SHA256.Create()) Sha256 = BitConverter.ToString(hash.ComputeHash(stream)).Replace("-", "").ToLowerInvariant();
         Exists = true;
+    }
+    static bool IsSafeKeyComponent(string value, bool documentFolder) {
+        string[] pieces = value.Split('~');
+        string name = pieces[0];
+        if (!System.Text.RegularExpressions.Regex.IsMatch(name, @"\A[A-Za-z0-9_-][A-Za-z0-9._-]*\z") ||
+            name.EndsWith(".") || System.Text.RegularExpressions.Regex.IsMatch(name, @"^(?i:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)")) return false;
+        if (pieces.Length == 1) return true;
+        if (!documentFolder || pieces.Length != 2 || name.Contains("..") || value.Length > 255) return false;
+        int count = 0;
+        foreach (char c in name) if (c == '_') count++;
+        int previous = 0;
+        foreach (string position in pieces[1].Split('-')) {
+            int ordinal;
+            if (!System.Text.RegularExpressions.Regex.IsMatch(position, @"\A[1-9][0-9]*\z") ||
+                !Int32.TryParse(position, out ordinal) || ordinal <= previous || ordinal > count) return false;
+            previous = ordinal;
+        }
+        return true;
     }
     List<FindData> Entries(string directory) {
         var result = new List<FindData>(); FindData data;

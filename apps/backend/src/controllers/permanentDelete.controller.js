@@ -6,7 +6,8 @@ const createController = (service) => {
       }
       const data = await service[method]({ actorUserId: req.user?.id, activeProject: req.activeProject,
         projectId: req.query.projectId, documentId: req.params.documentId, operationId: req.query.operationId,
-        requestKey: req.get('Idempotency-Key'), reason: req.body?.reason });
+        requestKey: req.get('Idempotency-Key'), reason: req.body?.reason,
+        ...(req.body?.retry && { retry: req.body.retry }) });
       const statusCode = data.status === 'COMPLETED' ? 200 : data.status === 'CONFLICT' ? 409 : data.status === 'FAILED' ? 500 : 202;
       return res.status(statusCode).json({ success: data.status === 'COMPLETED', message: data.message, data });
     } catch (error) {

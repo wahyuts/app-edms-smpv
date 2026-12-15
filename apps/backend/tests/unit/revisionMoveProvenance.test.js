@@ -1,5 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const { createLoader } = require('../helpers/approvalEmailLoader');
 const provenance = require('../../src/repositories/storageNamespace.repository');
 const { digest, namespace } = require('../../src/utils/storageNamespace');
@@ -7,8 +9,8 @@ const { buildCanonicalPhysicalFileName, buildRevisionStorageKey } = require('../
 const { createRepository } = require('../../src/repositories/documentDelete.repository');
 const { deriveFolderTargets } = require('../../src/utils/documentFolder');
 
-const fixture = ({ role = 'Team Process', revision, failure = null } = {}) => {
-  const ns = namespace({ version: 1, provider: 'local', root: 'D:/isolated-fixture', device: '1', inode: '2', birthtime: 3 });
+const fixture = ({ role = 'Team Process', revision, failure = null, native } = {}) => {
+  const ns = native?.historical || namespace({ version: 1, provider: 'local', root: 'D:/isolated-fixture', device: '1', inode: '2', birthtime: 3 });
   const document = { id: 'DOC-1', projectId: 'PRJ-1', projectCode: 'TEST', documentNumber: 'PFD-1', lifecycle: 'Active',
     status: role === 'Team Process' ? 'Process Review' : 'Project Review',
     revision: revision || (role === 'Team Process' ? 'IFR-Submitted' : 'IFA-Submitted'),
@@ -20,7 +22,7 @@ const fixture = ({ role = 'Team Process', revision, failure = null } = {}) => {
   const file = { file_id: document.activeFileId, document_id: document.id, project_id: document.projectId,
     original_file_name: 'Revision.pdf', physical_file_name: physicalFileName, storage_key: key, relative_path: key,
     file_size: 7, checksum: digest('content'), uploaded_at: '2026-10-01T00:00:00Z' };
-  const proof = { rootIdentity: 'native-root', identity: 'native-revision', sha256: file.checksum, size: 7 };
+  const proof = native?.historicalProof || { rootIdentity: 'native-root', identity: 'native-revision', sha256: file.checksum, size: 7 };
   const attachmentKey = 'projects/TEST/documents/PFD-1/attachments/process-comments/existing.pdf';
   const attachment = { ...file, file_id: 'ATTACHMENT', storage_key: attachmentKey, relative_path: attachmentKey };
   const bind = (f, p) => ({ file_id: f.file_id, namespace_id: ns.id, storage_key_snapshot: f.storage_key,
@@ -33,13 +35,19 @@ const fixture = ({ role = 'Team Process', revision, failure = null } = {}) => {
   const objects = new Map([[key, { exists: true, ...proof }], [attachmentKey, { exists: true, ...proof, identity: 'native-attachment' }]]);
   const before = structuredClone(committed), objectsBefore = structuredClone(objects), trace = [];
   let staged;
-  let activeNamespace = ns;
+  let activeNamespace = native?.current || ns;
   const connection = {
     async beginTransaction() { staged = structuredClone(committed); trace.push('begin'); },
     async commit() {
       for (const f of staged.files) {
         const b = staged.bindings.find((v) => v.file_id === f.file_id);
         assert.equal(b.storage_key_snapshot, f.storage_key);
+        if (native && f.file_id === file.file_id) {
+          const { exists, ...proof } = await native.inspect(f.storage_key);
+          assert.equal(exists, true);
+          assert.deepEqual(JSON.parse(b.evidence).localIdentity, proof);
+          continue;
+        }
         assert.deepEqual(JSON.parse(b.evidence).localIdentity, (({ exists, ...p }) => p)(objects.get(f.storage_key)));
       }
       committed = staged; staged = undefined; trace.push('commit');
@@ -83,8 +91,10 @@ const fixture = ({ role = 'Team Process', revision, failure = null } = {}) => {
     },
   };
   const storage = {
+    resolveDocumentWritePrefix: async () => 'projects/TEST/documents/PFD-1/',
     async captureNamespace() { return activeNamespace; },
     async inspectOwnedExact(k, captured) {
+      if (native) { assert.equal(captured.id, native.current.id); return native.inspect(k); }
       assert.equal(captured.id, ns.id); trace.push(`inspect:${k}`);
       const p = objects.get(k); assert.ok(p);
       if (k !== key && failure === 'inspection') throw new Error('Destination inspection failed');
@@ -96,6 +106,7 @@ const fixture = ({ role = 'Team Process', revision, failure = null } = {}) => {
       const compensating = staged === undefined;
       trace.push(compensating ? 'compensate' : 'move');
       if (!compensating && failure === 'move') throw new Error('Physical move failed');
+      if (native) await native.move(source, destination);
       assert.ok(objects.has(source)); assert.ok(!objects.has(destination));
       objects.set(destination, objects.get(source)); objects.delete(source);
     },
@@ -134,6 +145,60 @@ const fixture = ({ role = 'Team Process', revision, failure = null } = {}) => {
     replaceSourceIdentity() { objects.get(key).identity = 'replaced-file'; },
   };
 };
+
+test('both Approval A roles work with a real recreated Windows root while retaining historical bindings',
+  { skip: process.platform !== 'win32' }, async t => {
+    const { operate } = require('../../src/storage/windowsExactFile');
+    const testRoot = path.resolve(__dirname, '../../../../tmp');
+    const inspect = async (root, key) => {
+      const { exists, rootIdentity, identity, sha256, size } = await operate(root, key);
+      return { exists, rootIdentity, identity, sha256, size };
+    };
+    for (const role of ['Team Process', 'Team Project']) {
+      const root = await fs.mkdtemp(path.join(testRoot, 'edms-recreated-root-'));
+      t.after(async () => {
+        const resolved = path.resolve(root);
+        assert.equal(path.dirname(resolved), testRoot);
+        assert.match(path.basename(resolved), /^edms-recreated-root-/);
+        await fs.rm(resolved, { recursive: true, force: true });
+      });
+      const activeRoot = path.join(root, 'storage');
+      await fs.mkdir(activeRoot);
+      const capture = async () => {
+        const real = await fs.realpath(activeRoot);
+        const stat = await fs.stat(real);
+        return namespace({ version: 1, provider: 'local', root: real,
+          device: String(stat.dev), inode: String(stat.ino), birthtime: stat.birthtimeMs });
+      };
+      const original = fixture({ role }).state.files[0].storage_key;
+      const put = async () => {
+        const file = path.join(activeRoot, original);
+        await fs.mkdir(path.dirname(file), { recursive: true });
+        await fs.writeFile(file, 'content');
+      };
+      await put();
+      const historical = await capture();
+      const { exists, ...historicalProof } = await inspect(activeRoot, original);
+      assert.equal(exists, true);
+      await fs.rename(activeRoot, path.join(root, 'old-storage'));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      await put();
+      const current = await capture();
+      const native = { historical, current, historicalProof, inspect: key => inspect(activeRoot, key),
+        async move(source, destination) {
+          const newPath = path.join(activeRoot, destination);
+          await fs.mkdir(path.dirname(newPath), { recursive: true });
+          await fs.rename(path.join(activeRoot, source), newPath);
+        } };
+      const f = fixture({ role, native });
+      await f.engine.applyWorkflowTransition(f.args());
+      const [binding] = f.state.bindings;
+      assert.equal(binding.namespace_id, historical.id);
+      assert.equal(JSON.parse(binding.evidence).observedNamespaceId, current.id);
+      assert.equal((await native.inspect(original)).exists, false);
+      assert.equal((await native.inspect(binding.storage_key_snapshot)).sha256, historicalProof.sha256);
+    }
+  });
 
 test('existing limitation: workflow revision move without legacy binding fails closed and rolls back, not repaired by Delete UX patch', async () => {
   const f = fixture({ role: 'Team Process', revision: 'IFR-Submitted' });
