@@ -1,4 +1,9 @@
-const { digest, pending } = require('../utils/storageNamespace');
+const { digest, pending, sameNamespace } = require('../utils/storageNamespace');
+const { isRecreatedLocalRoot, parseNamespaceBinding, verifyFile } = require('../services/fileProvenance.service');
+const { documentPrefixOf } = require('../utils/documentFolder');
+
+const sameLocalIdentity = (left, right) => Boolean(left && right &&
+  ['rootIdentity', 'identity', 'sha256', 'size'].every(key => left[key] === right[key]));
 
 // No pool/config import: callers supply their existing business transaction.
 const bindNewFile = async (connection, fileId, storageKey, captured) => {
@@ -20,21 +25,30 @@ const bindNewFile = async (connection, fileId, storageKey, captured) => {
 };
 
 const completeNewFile = async (connection, fileId, storage) => {
-  const [[file]] = await connection.execute(`SELECT f.*, b.namespace_id, b.storage_key_snapshot,
+  const [[file]] = await connection.execute(`SELECT f.*, b.namespace_id, b.storage_key_snapshot, b.evidence,
     n.descriptor FROM stored_files f JOIN stored_file_namespace_bindings b ON b.file_id=f.file_id
     JOIN storage_namespaces n ON n.id=b.namespace_id WHERE f.file_id=?`, [fileId]);
   if (!file || file.storage_key !== file.storage_key_snapshot) throw pending('FILE_NAMESPACE_UNVERIFIED');
-  const captured = { id: file.namespace_id, encoded: file.descriptor, descriptor: JSON.parse(file.descriptor) };
-  const proof = await require('../services/fileProvenance.service').verifyFile(storage, captured, file);
+  const historical = parseNamespaceBinding(file);
+  const marker = typeof file.evidence === 'string' ? JSON.parse(file.evidence) : file.evidence;
+  const restoredMove = marker?.source === 'WORKFLOW_MOVE_RECREATED_LOCAL_ROOT_PENDING';
+  const captured = restoredMove ? await storage.captureNamespace() : historical;
+  if (restoredMove && (!isRecreatedLocalRoot(historical, captured) || marker.observedNamespaceId !== captured.id)) {
+    throw pending('NAMESPACE_MISMATCH');
+  }
+  const proof = await verifyFile(storage, captured, file);
+  if (restoredMove && !sameLocalIdentity(marker.localIdentity, proof.localIdentity)) throw pending('FILE_PROVENANCE_CONFLICT');
+  const evidence = restoredMove
+    ? { source: 'WORKFLOW_MOVE_RECREATED_LOCAL_ROOT', version: 1, observedNamespaceId: captured.id, ...proof }
+    : { source: 'UPLOAD_ADAPTER_SNAPSHOT', version: 1, ...proof };
   const [result] = await connection.execute(`UPDATE stored_file_namespace_bindings SET evidence=?
     WHERE file_id=? AND namespace_id=? AND storage_key_snapshot=?`,
-  [JSON.stringify({ source: 'UPLOAD_ADAPTER_SNAPSHOT', version: 1, ...proof }), fileId, captured.id, file.storage_key]);
+  [JSON.stringify(evidence), fileId, historical.id, file.storage_key]);
   if (result.affectedRows !== 1) throw pending('FILE_NAMESPACE_UNVERIFIED');
 };
 
 const prepareFileMove = async (connection, fileId, sourceKey, destinationKey, storage) => {
   const { validateStorageKey } = require('../validators/storage.validator');
-  const { verifyFile } = require('../services/fileProvenance.service');
   if (validateStorageKey(sourceKey) !== sourceKey || validateStorageKey(destinationKey) !== destinationKey
     || sourceKey === destinationKey) throw pending('FILE_PROVENANCE_CONFLICT');
   const [[file]] = await connection.execute(`SELECT f.*, b.namespace_id, b.storage_key_snapshot, b.evidence,
@@ -43,18 +57,25 @@ const prepareFileMove = async (connection, fileId, sourceKey, destinationKey, st
   if (!file || file.storage_key !== sourceKey || file.storage_key_snapshot !== sourceKey) {
     throw pending('FILE_NAMESPACE_UNVERIFIED');
   }
-  const captured = { id: file.namespace_id, encoded: file.descriptor, descriptor: JSON.parse(file.descriptor) };
+  const historical = parseNamespaceBinding(file);
   const previous = JSON.parse(file.evidence);
+  const current = await storage.captureNamespace();
+  const recreated = !sameNamespace(historical, current) && isRecreatedLocalRoot(historical, current);
+  if (recreated && documentPrefixOf(sourceKey) !== documentPrefixOf(destinationKey)) throw pending('FOLDER_SCOPE_INVALID');
+  const captured = recreated ? current : historical;
   const proof = await verifyFile(storage, captured, file);
   if (previous.sha256 !== proof.sha256 || previous.size !== proof.size
-    || (captured.descriptor.provider === 'local' && (!previous.localIdentity
-      || ['rootIdentity', 'identity', 'sha256', 'size'].some((key) => previous.localIdentity[key] !== proof.localIdentity[key])))) {
+    || (captured.descriptor.provider === 'local' &&
+      (!recreated || previous.observedNamespaceId === current.id) && !sameLocalIdentity(previous.localIdentity, proof.localIdentity))) {
     throw pending('FILE_PROVENANCE_CONFLICT');
   }
+  const evidence = recreated
+    ? { source: 'WORKFLOW_MOVE_RECREATED_LOCAL_ROOT_PENDING', version: 1, observedNamespaceId: current.id, ...proof }
+    : { source: 'UPLOAD_ADAPTER_SNAPSHOT', version: 1 };
   // Provisional destination evidence stays uncommitted until post-move completion succeeds.
   const [result] = await connection.execute(`UPDATE stored_file_namespace_bindings SET storage_key_snapshot=?,evidence=?
     WHERE file_id=? AND namespace_id=? AND storage_key_snapshot=?`,
-  [destinationKey, JSON.stringify({ source: 'UPLOAD_ADAPTER_SNAPSHOT', version: 1 }), fileId, captured.id, sourceKey]);
+  [destinationKey, JSON.stringify(evidence), fileId, historical.id, sourceKey]);
   if (result.affectedRows !== 1) throw pending('FILE_NAMESPACE_UNVERIFIED');
 };
 

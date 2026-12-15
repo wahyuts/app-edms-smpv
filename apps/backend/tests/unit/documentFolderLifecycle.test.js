@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const { digest, namespace } = require('../../src/utils/storageNamespace');
 const { cleanupFolderPlan } = require('../../src/services/documentFolderCleanup.service');
 
-const make = () => {
+const make = (enhanced = false) => {
   const ns = namespace({ version: 1, provider: 'local', root: 'synthetic' });
   const plans = [{ namespace: ns, prefix: 'projects/TEST/documents/DOC-1/', rootIdentity: 'root',
     observed: { rootIdentity: 'root', directories: [{ key: 'projects/TEST/documents/DOC-1', identity: 'folder' }], objects: [] } }];
@@ -14,14 +14,18 @@ const make = () => {
   const state = { phase: 'MANIFEST_FINALIZED', missing: false, fileTerminal: true, folderFailure: false, finalizations: 0,
     notified: 0, cleanups: 0, trace: [], execution: { operation_id: 'OP', phase: 'MANIFEST_FINALIZED', inventory: JSON.stringify({ inventory,
       folderCleanup: { version: 1, state: 'PREPARED', plans, planDigest: digest(JSON.stringify(plans)) } }) } };
-  const c = { beginTransaction: async () => {}, commit: async () => { state.trace.push('COMMIT'); }, rollback: async () => {}, release() {},
+  const c = { beginTransaction: async () => {}, commit: async () => { state.trace.push('COMMIT'); }, rollback: async () => {},
+    release() { state.released = true; }, destroy() { state.destroyed = true; },
     execute: async (sql, args) => {
-      if (sql.startsWith('SELECT GET_LOCK')) return [[{ acquired: 1 }]];
+      if (sql.startsWith('SELECT GET_LOCK')) {
+        if (state.claimAckLost) throw Object.assign(new Error('lost claim response'), { code: 'CONNECTION_LOST' });
+        return [[{ acquired: 1 }]];
+      }
       if (sql.startsWith('SELECT IS_USED_LOCK')) return [[{ owned: 1 }]];
-      if (sql.startsWith('SELECT RELEASE_LOCK')) return [[{}]];
+      if (sql.startsWith('SELECT RELEASE_LOCK')) return [[{ released: state.releaseUnconfirmed ? null : 1 }]];
       if (sql.startsWith('SELECT * FROM document_delete_operations')) return [[{ id: 'OP', pending_metadata: state.cancelled
         ? JSON.stringify({ reservationRecovery: { state: 'CANCELLED_BEFORE_IO' } }) : '{}' }]];
-      if (sql.startsWith('SELECT * FROM document_delete_executions')) return [[{ ...state.execution, phase: state.phase }]];
+      if (sql.startsWith('SELECT * FROM document_delete_executions')) return [state.phase ? [{ ...state.execution, phase: state.phase }] : []];
       if (sql.startsWith('SELECT * FROM document_delete_attempts')) return [[{ state: state.fileTerminal ? 'SUCCEEDED' : 'UNKNOWN' }]];
       if (sql.startsWith('UPDATE document_delete_executions SET inventory=')) {
         state.execution.inventory = args[0]; state.trace.push(JSON.parse(args[0]).folderCleanup.state); return [{ affectedRows: 1 }];
@@ -32,11 +36,17 @@ const make = () => {
     } };
   const repository = { lockOperation: async () => ({ id: 'OP' }), prepare: async () => state.execution,
     inventory: async () => inventory, readManifest: async () => [{ id: 'M', cleanup_state: state.fileTerminal ? 'DELETED' : 'FAILED' }],
+    cancelBeforeIo: async (_c, op, why) => { state.cancelled = true; state.trace.push(`cancel ${op.id} ${why}`); },
     finalize: async (connection, op, execution) => {
       assert.equal(state.missing, true); assert.equal(JSON.parse(execution.inventory).folderCleanup.state, 'CONFIRMED');
       state.finalizations++; state.phase = 'COMPLETED'; state.execution.completion_snapshot = JSON.stringify({ completedAt: '2026-11-03T00:00:00Z' });
     } };
   const storage = {
+    ...(enhanced && { documentFolderProtocol: () => ({
+      deleteProof: async () => ({ prefix: plans[0].prefix, namespace: ns }),
+      guardDelete: async () => { throw Object.assign(new Error('collision'), { code: 'DOCUMENT_FOLDER_COLLISION' }); },
+      withDestructiveFolder: async (_c, _s, _p, fn) => fn({ assertOwned: async () => {} }),
+    }) }),
     cleanupDocumentFolders: async () => {
       assert.equal(JSON.parse(state.execution.inventory).folderCleanup.state, 'RUNNING');
       assert.ok(state.trace.indexOf('RUNNING') < state.trace.lastIndexOf('COMMIT'));
@@ -47,6 +57,7 @@ const make = () => {
   };
   const module = { exports: {} };
   const mocks = { '../utils/storageNamespace': require('../../src/utils/storageNamespace'),
+    '../repositories/permanentDeleteApi.repository': { createRepository: () => ({ assertHistory: async () => {} }) },
     '../repositories/documentDelete.repository': { createRepository: () => repository },
     './documentFolderCleanup.service': { cleanupFolderPlan }, '../config/logger': { error() {} },
     './documentDeleteNotification.service': { createDeleteNotificationDispatcher: () => ({ dispatch: async () => { state.notified++; return { status: 'DELIVERED' }; } }) } };
@@ -58,6 +69,30 @@ const make = () => {
   const engine = (hooks = {}) => module.exports.createDeleteEngine({ pool: { getConnection: async () => c }, coordination: {}, storage, hooks });
   return { state, engine };
 };
+test('Enhanced delete discards pooled connections with an unconfirmed named lock outcome', async () => {
+  const lost = make(true); lost.state.claimAckLost = true;
+  assert.equal((await lost.engine().resume('OP')).reason, 'CONNECTION_LOST');
+  assert.equal(lost.state.destroyed, true);
+  assert.equal(lost.state.released, undefined);
+  assert.equal(lost.state.cleanups, 0);
+
+  const unconfirmed = make(true); unconfirmed.state.releaseUnconfirmed = true;
+  await unconfirmed.engine().resume('OP');
+  assert.equal(unconfirmed.state.destroyed, true);
+  assert.equal(unconfirmed.state.released, undefined);
+});
+
+test('final deterministic rejection before manifest safely cancels; pending execution is never cancelled', async () => {
+  const fresh = make(true); fresh.state.phase = null;
+  const rejected = await fresh.engine().resume('OP');
+  assert.equal(rejected.reason, 'DELETE_RESERVATION_CANCELLED');
+  assert.ok(fresh.state.trace.includes('cancel OP DOCUMENT_FOLDER_COLLISION'));
+  assert.equal(fresh.state.cleanups, 0);
+  const pending = make(true);
+  assert.equal((await pending.engine().resume('OP')).reason, 'DOCUMENT_FOLDER_COLLISION');
+  assert.equal(pending.state.cancelled, undefined);
+  assert.equal(pending.state.cleanups, 0);
+});
 test('folder cleanup intent is durable after files, before metadata finalization and notifications', async () => {
   const f = make(); assert.equal((await f.engine().resume('OP')).status, 'COMPLETED');
   assert.equal(f.state.finalizations, 1); assert.equal(f.state.notified, 1);

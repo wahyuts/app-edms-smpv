@@ -26,4 +26,19 @@ const verifyFile = async (storage, captured, file) => {
     ) } : {}) };
 };
 
-module.exports = { assertNamespace, verifyFile };
+// A replaced Windows root can be proven for normal workflow, not for destructive cleanup.
+const isRecreatedLocalRoot = (historical, current) => {
+  assertNamespace(historical);
+  assertNamespace(current);
+  const old = historical.descriptor, now = current.descriptor;
+  return !sameNamespace(historical, current) && old.provider === 'local' && now.provider === 'local' &&
+    /^[A-Za-z]:\\/.test(old.root) && old.root === now.root &&
+    typeof old.device === 'string' && /^\d+$/.test(old.device) && old.device === now.device &&
+    [old, now].every(root => typeof root.inode === 'string' && /^\d+$/.test(root.inode) && Number.isFinite(root.birthtime)) &&
+    old.inode !== now.inode && old.birthtime !== now.birthtime;
+};
+
+const parseNamespaceBinding = file => ({ id: file.namespace_id, encoded: file.descriptor,
+  descriptor: typeof file.descriptor === 'string' ? JSON.parse(file.descriptor) : null });
+
+module.exports = { assertNamespace, verifyFile, isRecreatedLocalRoot, parseNamespaceBinding };

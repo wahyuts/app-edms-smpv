@@ -67,6 +67,7 @@ const submit = async ({ actorUserId, documentId, activeProject, payload = {}, re
       const foundation = await documents.findDocumentRegisterById(documentId);
       const physicalFileName = buildAttachmentPhysicalFileName({ attachmentId, originalFileName: temporary.originalFileName });
       destination = buildAttachmentStorageKey({ documentNumber: document.document_number, projectCode: foundation.projectCode,
+        documentPrefix: await storage.resolveDocumentWritePrefix({ projectId, documentId }),
         physicalFileName, workflowStatus: process ? 'Process Review' : 'Project Review' });
       validateStoredFileCapacity({ originalFileName: temporary.originalFileName, physicalFileName, storageKey: destination, relativePath: destination });
       const message = comment || (process

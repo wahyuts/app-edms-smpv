@@ -77,6 +77,7 @@ const fixture = (options = {}) => {
       consumeTemporaryUploadMetadata: async () => options.consumed === false ? 0 : 1,
     }],
     ['services/storage.service.js', {
+      resolveDocumentWritePrefix: async () => 'projects/SYNTHETIC/documents/SYNTHETIC-1/',
       finalize: async (from, to) => { trace.push('FINALIZE'); if (options.failure === 'finalize') throw new Error('Finalize failed'); objects.add(to); },
       delete: async key => { trace.push('COMPENSATE'); objects.delete(key); },
     }],

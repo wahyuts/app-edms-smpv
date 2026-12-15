@@ -4,7 +4,8 @@ const { createOwnershipPreflight } = require('./legacyDeleteRestriction.service'
 const { createEligibilityPreflight } = require('./deleteEligibility.service');
 const realtimeDocumentPublisher = require('./realtimeDocumentPublisher.service');
 const logger = require('../config/logger');
-const { isCancelledDelete: isRecovered } = require('../utils/storageNamespace');
+const { digest, isCancelledDelete: isRecovered } = require('../utils/storageNamespace');
+const { reservationMarker, legacyRetryConfirmation } = require('../utils/deleteRetryConfirmation');
 
 const fault = (statusCode, message, data = {}) => Object.assign(new Error(message), { statusCode, publicDeleteError: true, data });
 const LEGACY_REASON = 'LEGACY_STORAGE_OWNERSHIP_UNVERIFIED';
@@ -14,7 +15,8 @@ const restrictionResult = (args) => ({ status: 'CONFLICT', reasonCode: LEGACY_RE
   projectId: args.projectId, documentId: args.documentId, title: LEGACY_TITLE, message: LEGACY_MESSAGE });
 const possibleResult = (args) => ({ ...restrictionResult(args), reasonCode: 'DELETE_OWNERSHIP_UNVERIFIED',
   message: `Kemungkinan ${LEGACY_MESSAGE.charAt(0).toLowerCase()}${LEGACY_MESSAGE.slice(1)}` });
-const createPermanentDeleteApi = ({ pool, coordination, engine, storage, publishCompleted = realtimeDocumentPublisher.publishDocumentDeleted }) => {
+const createPermanentDeleteApi = ({ pool, coordination, engine, storage, retrySecret, publishCompleted = realtimeDocumentPublisher.publishDocumentDeleted }) => {
+  const enhanced = Boolean(storage?.documentFolderProtocol);
   const repository = createRepository({ pool });
   const ownershipPreflight = createOwnershipPreflight({ repository });
   const eligibilityPreflight = createEligibilityPreflight({ storage });
@@ -22,7 +24,10 @@ const createPermanentDeleteApi = ({ pool, coordination, engine, storage, publish
     const legacy = await ownershipPreflight(connection, args.projectId, args.documentId);
     if (legacy.blocked) return restrictionResult(args);
     const eligibility = await eligibilityPreflight(connection, args.projectId, args.documentId);
-    return eligibility.blocked ? possibleResult(args) : null;
+    if (!eligibility.blocked) return null;
+    if (/^(FOLDER_|DOCUMENT_FOLDER_)/.test(eligibility.reasonCode)) return { status: 'CONFLICT', reasonCode: 'DELETE_FOLDER_UNVERIFIED',
+      projectId: args.projectId, documentId: args.documentId, message: 'Kepemilikan folder dokumen belum dapat diverifikasi.' };
+    return possibleResult(args);
   };
   const authorize = async ({ actorUserId, activeProject, projectId, documentId }) => {
     if (!actorUserId) throw fault(401, 'Silakan login terlebih dahulu.');
@@ -33,10 +38,21 @@ const createPermanentDeleteApi = ({ pool, coordination, engine, storage, publish
     const membership = await repository.authorize(projectId, actorUserId);
     if (membership?.official_role !== 'Admin') throw fault(403, 'Hanya Admin pada project aktif yang dapat menghapus dokumen.');
   };
-  const describe = async (op, fallback) => {
+  const describe = async (op, fallback, { retired = false } = {}) => {
     if (isRecovered(op)) {
+      const marker = reservationMarker(op);
+      let confirmation;
+      if (!retired && enhanced) {
+        confirmation = marker.confirmation;
+        if (!confirmation && retrySecret) {
+          const gate = await repository.retryGate(op.project_id, op.document_id);
+          const audit = await repository.cancellationAudit(`reservation-recovery:${digest(op.id)}`, op.project_id, op.document_id);
+          confirmation = legacyRetryConfirmation(op, gate, audit?.metadata, retrySecret);
+        }
+      }
       return { status: 'CONFLICT', reasonCode: 'DELETE_RESERVATION_CANCELLED', operationId: op.id,
         projectId: op.project_id, documentId: op.document_id,
+        ...(confirmation && { retryConfirmation: { operationId: op.id, confirmation } }),
         message: 'Reservation penghapusan sebelumnya telah dibatalkan melalui recovery. Dokumen tetap dapat digunakan.' };
     }
     const { execution, attempts, uncertain } = await repository.state(op);
@@ -65,6 +81,11 @@ const createPermanentDeleteApi = ({ pool, coordination, engine, storage, publish
   const status = async (args) => {
     await authorize(args);
     const op = await repository.operation(args.projectId, args.documentId);
+    if (enhanced && op) await repository.assertHistory(op);
+    if (enhanced && args.operationId && op?.id !== args.operationId) {
+      const prior = await repository.archived(args.projectId, args.documentId, { operationId: args.operationId });
+      if (prior) return describe(prior, null, { retired: true });
+    }
     if (!op && !args.operationId) {
       const document = await repository.document(args.documentId);
       if (document?.project_id === args.projectId) {
@@ -87,44 +108,80 @@ const createPermanentDeleteApi = ({ pool, coordination, engine, storage, publish
     if (args.reason != null && (typeof args.reason !== 'string' || args.reason.trim().length > 1000)) throw fault(422, 'Alasan maksimal 1000 karakter.');
     const reason = args.reason?.trim() || null;
     const requestIdentity = createHash('sha256').update(args.requestKey).digest('hex');
+    const sameRequest = operation => operation?.request_identity === requestIdentity &&
+      String(operation.initiated_by_user_id) === String(args.actorUserId);
     let op = await repository.operation(args.projectId, args.documentId);
-    if (op && isRecovered(op)) {
-      const rejection = await repository.readOwnershipSnapshot(c => preflight(c, args));
-      return rejection || describe(op);
+    let retry;
+    if (enhanced) {
+      if (op) await repository.assertHistory(op);
+      const archived = await repository.archived(args.projectId, args.documentId, { requestIdentity });
+      if (archived) return describe(archived, null, { retired: true });
+      if (op && isRecovered(op) && op.request_identity !== requestIdentity && args.retry?.operationId === op.id &&
+          typeof args.retry.confirmation === 'string' && /^(?:[a-f0-9-]{36}|[a-f0-9]{64})$/.test(args.retry.confirmation)) retry = args.retry;
     }
-    if (op && (op.request_identity !== requestIdentity || String(op.initiated_by_user_id) !== String(args.actorUserId))) {
-      if ((await describe(op)).status === 'COMPLETED') { await engine.resume(op.id); return describe(op); }
+    if (op && isRecovered(op)) {
+      if (!retry) {
+        const rejection = enhanced ? null : await repository.readOwnershipSnapshot(c => preflight(c, args));
+        return rejection || describe(op);
+      }
+      op = null;
+    }
+    if (op && !sameRequest(op)) {
+      if ((await describe(op)).status === 'COMPLETED') {
+        if (!enhanced) await engine.resume(op.id);
+        return describe(op);
+      }
       throw fault(409, 'Operasi penghapusan untuk dokumen ini sudah tersedia.', { ...(await describe(op)), status: 'CONFLICT' });
     }
     if (!op) {
       const document = await repository.document(args.documentId);
       if (!document) throw fault(404, 'Dokumen tidak ditemukan.');
       if (document.project_id !== args.projectId) throw fault(403, 'Dokumen tidak termasuk project aktif.');
+      const proposedId = randomUUID();
+      let reservedId = proposedId;
       try {
-        await coordination.reserve({ id: randomUUID(), projectId: args.projectId, documentId: args.documentId,
-          documentNumber: document.document_number, userId: args.actorUserId, reason, requestIdentity }, {
+        const reserved = await coordination.reserve({ id: proposedId, projectId: args.projectId, documentId: args.documentId,
+          documentNumber: document.document_number, userId: args.actorUserId, reason, requestIdentity, ...(retry && { retry }) }, {
+          ...(retrySecret && { legacyConfirmation: (op, gate, evidence) => legacyRetryConfirmation(op, gate, evidence, retrySecret) }),
           beforeReserve: async connection => {
             const result = await preflight(connection, args);
             if (!result) return;
             throw fault(409, result.message, result);
           },
         });
+        reservedId = reserved?.id ?? proposedId;
       } catch (error) {
+        if (error.publicDeleteError) throw error;
+        if (retry && error.code === 'DELETE_RETRY_CONFIRMATION_INVALID') throw fault(409, 'Konfirmasi penghapusan baru tidak valid.', { status: 'CONFLICT' });
         op = await repository.operation(args.projectId, args.documentId);
         if (!op) throw error;
-        if (op.request_identity !== requestIdentity || String(op.initiated_by_user_id) !== String(args.actorUserId)) {
+        if (!sameRequest(op)) {
           throw fault(409, 'Penghapusan dokumen sedang diproses.', { ...(await describe(op)), status: 'CONFLICT' });
         }
+        if (enhanced) { await repository.assertHistory(op); return describe(op); }
       }
       op = await repository.operation(args.projectId, args.documentId);
+      if (enhanced && (op?.id !== reservedId || !sameRequest(op))) {
+        const archived = await repository.archived(args.projectId, args.documentId, { requestIdentity });
+        if (archived?.id === reservedId) return describe(archived, null, { retired: true });
+        throw fault(409, 'Reservasi penghapusan berubah. Periksa status operasi.', { status: 'CONFLICT', operationId: reservedId });
+      }
+      if (enhanced) await repository.assertHistory(op);
     }
     const before = await describe(op);
+    if (enhanced && isRecovered(op)) return before;
     if (before.status === 'UNKNOWN') return before;
     if (before.status !== 'COMPLETED') {
       const gate = await coordination.evaluateQuiescence(op.id);
       if (gate?.status !== 'QUIESCENCE_CONFIRMED') return describe(op);
     }
     const result = await engine.resume(op.id);
+    if (enhanced && result.reason === 'DELETE_RESERVATION_CANCELLED') {
+      const cancelled = await repository.operation(args.projectId, args.documentId);
+      if (cancelled?.id === op.id && isRecovered(cancelled)) return describe(cancelled);
+      const archived = await repository.archived(args.projectId, args.documentId, { operationId: op.id });
+      if (archived) return describe(archived, null, { retired: true });
+    }
     return describe(op, result);
   };
   return Object.freeze({ remove, status });

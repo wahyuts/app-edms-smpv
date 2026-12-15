@@ -99,6 +99,23 @@ test('intent is durable with exact keys before adapter invocation, including com
   assert.equal([...f.state.writers.values()][0].lifecycle_state, 'SETTLED');
 });
 
+test('claimed I/O uses the lock connection for durable intent and never invokes storage after claim loss', async () => {
+  const f = fixture(); const connection = await f.evidencePool.getConnection();
+  let checks = 0; let adapterCalls = 0;
+  const claim = { connection, assertOwned: async () => {
+    if (++checks >= 3) throw Object.assign(new Error('claim lost'), { code: 'FOLDER_CLAIM_LOST' });
+  } };
+  try {
+    await assert.rejects(f.service.runWriter(scope, () => f.service.trackIo({ type: 'MOVE', provider: 'r2',
+      sourceKey: 'projects/P/documents/D/revisions/IFR-Submitted/file.pdf',
+      destinationKey: 'projects/P/documents/D/revisions/IFA-Submitted/file.pdf', folderClaim: claim,
+      requiresWriter: true }, () => { adapterCalls++; })), { code: 'FOLDER_CLAIM_LOST' });
+    assert.equal(adapterCalls, 0);
+    assert.equal([...f.state.io.values()][0].state, 'IN_FLIGHT');
+    assert.equal([...f.state.writers.values()][0].lifecycle_state, 'UNRESOLVED');
+  } finally { connection.release(); }
+});
+
 for (const kind of ['R2 timeout', 'MySQL disconnect', 'DB rollback', 'local partial failure']) {
   test(`${kind} does not prove storage settled; late completion cannot release reservation`, async () => {
     const f = fixture({ provider: kind === 'local partial failure' ? 'local' : 'r2' });

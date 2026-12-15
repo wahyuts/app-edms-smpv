@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+require('../helpers/offlineRuntimeConfig.cjs')();
 const { fixture } = require('../helpers/isolatedDocumentCoordination.cjs');
 const { pool } = require('../../src/config/database');
 const { pool: evidencePool } = require('../../src/config/documentCoordinationDatabase');

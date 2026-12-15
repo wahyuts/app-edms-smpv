@@ -13,6 +13,7 @@ const allowed = new Set([
   'services/fileAccess.service.js', 'repositories/fileAccess.repository.js', 'utils/contentDisposition.js',
   'repositories/document.repository.js', 'repositories/projectMembership.repository.js',
   'utils/administration.js', 'utils/userEmail.js', 'utils/storageKeyBuilder.js',
+  'utils/documentFolder.js', 'utils/documentFolderName.js', 'utils/storageNamespace.js', 'validators/storage.validator.js',
   'utils/storageMetadataCapacity.js', 'utils/fileName.js', 'utils/revisionHistoryStage.js', 'validators/approval.validator.js',
   'constants/document.constants.js', 'constants/administration.constants.js', 'constants/storage.constants.js',
   'controllers/document.controller.js', 'validators/document.validator.js', 'utils/response.js',
