@@ -41,7 +41,7 @@ const runWriter = async (scope, callback) => {
   });
 };
 
-const trackIo = async ({ type, sourceKey, destinationKey, provider, requiresWriter = false }, callback) => withContinuation(async () => {
+const trackIo = async ({ type, sourceKey, destinationKey, provider, requiresWriter = false, folderClaim }, callback) => withContinuation(async () => {
   const context = current();
   if (!context) {
     if (requiresWriter) throw new Error('Document storage mutation requires writer admission');
@@ -49,18 +49,23 @@ const trackIo = async ({ type, sourceKey, destinationKey, provider, requiresWrit
   }
   if (context.closed) throw repository.conflict();
   const id = randomUUID();
-  await repository.recordIo({ id, writerId: context.id, type, sourceKey, destinationKey, provider });
+  const step = { id, writerId: context.id, type, sourceKey, destinationKey, provider };
+  if (folderClaim) {
+    try { await repository.recordIo(step, folderClaim); }
+    catch (error) { context.uncertain = true; throw error; }
+  } else await repository.recordIo(step);
   if (context.closed) throw repository.conflict();
   try {
+    if (folderClaim) await folderClaim.assertOwned();
     const result = await callback();
-    await repository.finishIo({ id, state: 'SUCCEEDED', evidence: { acknowledged: true } }).catch(() => {
+    await repository.finishIo({ id, state: 'SUCCEEDED', evidence: { acknowledged: true } }, folderClaim).catch(() => {
       context.uncertain = true;
       logger.error('[DOCUMENT_ADMISSION] Storage completion evidence could not be persisted');
     });
     return result;
   } catch (error) {
     context.uncertain = true;
-    await repository.finishIo({ id, state: 'UNKNOWN', evidence: { code: error.code || error.name } }).catch(() => {});
+    await repository.finishIo({ id, state: 'UNKNOWN', evidence: { code: error.code || error.name } }, folderClaim).catch(() => {});
     throw error;
   }
 });

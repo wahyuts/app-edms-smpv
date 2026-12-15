@@ -124,8 +124,10 @@ const createPendingResume = ({ pool, coordination, storage, namespace, actorUser
     for (const item of report.items) {
       const state = { before: false, manifest: false, folder: false, deleted: new Set() };
       const guarded = {
+        ...(!engineFactory && { documentFolderProtocol: () => require('./documentFolderOwnership.service') }),
         captureNamespace: () => storage.captureNamespace(),
         inspectDocumentFolders: (...args) => storage.inspectDocumentFolders(...args),
+        inspectOwnedExact: (...args) => storage.inspectOwnedExact(...args),
         deleteOwnedExact: async (key, ns, evidence) => {
           const expected = item.proposedManifest.find(m => m.key === key);
           if (!state.manifest || !expected || !sameNamespace(ns, namespace) || !equal(evidence, expected)

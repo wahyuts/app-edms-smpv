@@ -17,7 +17,7 @@ const legacyTitle = "Dokumen Tidak Dapat Dihapus Permanen";
 const legacyMessage = "Dokumen ini merupakan dokumen lama yang dibuat sebelum fitur Permanent Delete diterapkan. Karena informasi penyimpanannya belum dapat diverifikasi, dokumen tidak dapat dihapus secara permanen.\n\nDokumen tetap dapat digunakan dan dikelola seperti biasa.";
 const isLegacyRestriction = (value) => value?.status === "CONFLICT" && [legacyReason, "DELETE_OWNERSHIP_UNVERIFIED"].includes(value?.reasonCode);
 const isDefinitiveRejection = (value) => isLegacyRestriction(value)
-  || (value?.status === "CONFLICT" && value?.reasonCode === "DELETE_RESERVATION_CANCELLED");
+  || (value?.status === "CONFLICT" && ["DELETE_RESERVATION_CANCELLED", "DELETE_FOLDER_UNVERIFIED"].includes(value?.reasonCode));
 
 export const DeleteDocumentModal = ({ documentItem, reason, onReasonChange, busy, result, error, onCancel, onConfirm, onRefresh }) => {
   const body = useRef(null);
@@ -105,6 +105,7 @@ const DeleteActionState = ({ documentItem, disabled, onRunAction, onComplete, pr
   const [error, setError] = useState("");
   const running = useRef(false);
   const identity = useRef(null);
+  const freshRetry = useRef(null);
   const generation = useRef(0);
   const mounted = useRef(true);
   const reconciliation = useRef(null);
@@ -137,7 +138,8 @@ const DeleteActionState = ({ documentItem, disabled, onRunAction, onComplete, pr
           identity.current ||= crypto.randomUUID();
           if (!refreshOnly) submitted.current = true;
           response = await (refreshOnly ? PermanentDeleteService.status({ documentId: documentItem.id, projectId: scope, operationId: result?.operationId, signal: controller.signal, timeout: 5000 })
-            : PermanentDeleteService.remove({ documentId: documentItem.id, projectId: scope, reason: reason.trim(), requestKey: identity.current }));
+            : PermanentDeleteService.remove({ documentId: documentItem.id, projectId: scope, reason: reason.trim(), requestKey: identity.current,
+              ...(freshRetry.current && { retry: freshRetry.current }) }));
         } catch (failure) {
           if (!isCurrent(scope, token)) return;
           if ([401,403,404,422].includes(failure.status)) {
@@ -193,7 +195,12 @@ const DeleteActionState = ({ documentItem, disabled, onRunAction, onComplete, pr
     }
   };
   const openModal = () => {
-    if (legacyConfirmed.current && !result?.operationId) {
+    if (result?.reasonCode === "DELETE_RESERVATION_CANCELLED" && result.retryConfirmation?.operationId === result.operationId) {
+      freshRetry.current = result.retryConfirmation;
+      legacyConfirmed.current = false; submitted.current = false; identity.current = null;
+      setResult(null); setError("");
+    } else if (legacyConfirmed.current && !result?.operationId) {
+      freshRetry.current = null;
       legacyConfirmed.current = false; submitted.current = false; identity.current = null;
       setResult(null); setError("");
     }

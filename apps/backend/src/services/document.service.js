@@ -30,7 +30,7 @@ const {
 } = require('../utils/administration');
 const {
   buildCanonicalPhysicalFileName,
-  buildRevisionStorageKey,
+  buildRevisionStorageKey, buildNewDocumentPrefix,
 } = require('../utils/storageKeyBuilder');
 const { validateStoredFileCapacity } = require('../utils/storageMetadataCapacity');
 
@@ -160,8 +160,9 @@ const createDocument = async ({ activeProject, actorOfficialRole, actorUserFullN
   });
   const documentType = await documentRepository.findDocumentTypeByDrawing(payload.drawing);
   const documentId = createEntityId(payload.drawing === 'PFD' ? 'DOC-PFD' : 'DOC-PID');
+  const documentPrefix = buildNewDocumentPrefix({ projectCode: project.projectCode, documentNumber: payload.documentNumber });
   return admission.runWriter({ projectId, documentId, type: 'CREATE_DOCUMENT',
-    temporaryFileId: payload.temporaryFileId }, async () => {
+    temporaryFileId: payload.temporaryFileId, documentPrefix }, async () => {
     // Revalidate after the durable claim; cleanup may have won during pre-validation.
     await assertTemporaryUploadAvailable({ actorUserId, temporaryFileId: payload.temporaryFileId });
     const revisionId = createEntityId('REV');
@@ -176,6 +177,7 @@ const createDocument = async ({ activeProject, actorOfficialRole, actorUserFullN
       submittedAt,
     });
     const permanentStorageKey = buildRevisionStorageKey({
+      documentPrefix,
       documentNumber: payload.documentNumber,
       physicalFileName,
       projectCode: project.projectCode,
@@ -270,7 +272,7 @@ const createDocument = async ({ activeProject, actorOfficialRole, actorUserFullN
         await documentRepository.completeStoredFileProvenance(connection, fileId);
       });
     } catch (error) {
-      if (finalized) {
+      if (finalized && admission.current()?.dbOutcome === 'ROLLED_BACK') {
         await storageService.delete(permanentStorageKey).catch(() => {});
       }
 

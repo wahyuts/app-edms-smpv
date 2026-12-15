@@ -28,6 +28,25 @@ test('namespace and document naming mismatch is never inferred as another cleanu
   assert.throws(() => deriveFolderTargets({ document: { document_number: 'OTHER' }, manifest: [{ namespace: ns,
     key: 'projects/TEST/documents/DOC-1/revisions/own.pdf' }] }), { code: 'FOLDER_OWNERSHIP_AMBIGUOUS' });
 });
+test('Windows native inspection accepts a positional suffix only at the document folder boundary', supported, async () => {
+  const f = await make([]);
+  const prefix = 'projects/TEST/documents/20-DA-99_SHT_01~1/';
+  const key = `${prefix}revisions/own.pdf`;
+  const directory = path.join(f.root, prefix, 'revisions');
+  await fs.mkdir(directory, { recursive: true });
+  const absoluteKey = path.join(f.root, key);
+  await fs.writeFile(absoluteKey, 'fixture');
+  try {
+    assert.equal((await f.driver.inspectOwnedExact(key, f.ns)).size, 7);
+    assert.deepEqual((await f.driver.inspectDocumentFolders(prefix, f.ns)).objects, [key]);
+    await assert.rejects(operateTree(f.root, 'projects/TEST~1/documents/DOC-1'), { code: 'STORAGE_INVALID_KEY' });
+    await assert.rejects(operateTree(f.root, 'projects/TEST/documents/20-DA-99_SHT_01~2-1'), { code: 'STORAGE_INVALID_KEY' });
+  } finally {
+    await fs.unlink(absoluteKey);
+    for (const dir of [directory, path.join(f.root, prefix), path.join(f.root, 'projects/TEST/documents'),
+      path.join(f.root, 'projects/TEST'), path.join(f.root, 'projects'), f.root]) await fs.rmdir(dir);
+  }
+});
 test('Windows removes only owned empty hierarchy bottom-up and preserves ancestors/siblings; repeat is safe', supported, async () => {
   const f = await make(); await fs.mkdir(path.join(f.root, 'projects/TEST/documents/OTHER'));
   await fs.writeFile(path.join(f.root, 'projects/TEST/documents/OTHER/keep.pdf'), 'keep');

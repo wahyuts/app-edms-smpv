@@ -172,6 +172,9 @@ const fixture = (state = {}) => {
     ['storage/storage.errors.js', { normalizeStorageError: (error) => error }],
     ['constants/storage.constants.js', { STORAGE_DIRECTORIES: {} }],
     ['validators/storage.validator.js', { validateStorageKey: (key) => key }],
+    ['services/documentFolderOwnership.service.js', { createOwnership: () => ({
+      withWrite: (_scope, _source, _destination, callback) => callback(null),
+    }) }],
   ]);
   const allowed = new Set(['services/documentAdmission.service.js', 'repositories/documentCoordination.repository.js',
     'repositories/documentGate.repository.js', 'services/storage.service.js', 'utils/storageNamespace.js']);

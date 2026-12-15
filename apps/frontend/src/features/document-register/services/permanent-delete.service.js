@@ -14,9 +14,9 @@ const request = async (callback) => {
 };
 
 export const PermanentDeleteService = {
-  remove: ({ documentId, projectId, reason, requestKey }) => request(() => apiClient.delete(
+  remove: ({ documentId, projectId, reason, requestKey, retry }) => request(() => apiClient.delete(
     `/v1/documents/${encodeURIComponent(documentId)}/permanent`,
-    { params: { projectId }, data: { reason }, headers: { "Idempotency-Key": requestKey } },
+    { params: { projectId }, data: { reason, ...(retry && { retry }) }, headers: { "Idempotency-Key": requestKey } },
   )),
   status: ({ documentId, projectId, operationId, signal, timeout }) => request(() => apiClient.get(
     `/v1/documents/${encodeURIComponent(documentId)}/permanent`, { params: { projectId, operationId }, signal, ...(timeout ? { timeout } : {}) },

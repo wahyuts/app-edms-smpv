@@ -34,6 +34,16 @@ const createEligibilityPreflight = ({ repository = createRepository({}), storage
       return { blocked: true, reasonCode: 'DELETE_OWNERSHIP_UNVERIFIED' };
     }
   }
+  if (storage?.documentFolderProtocol) {
+    try {
+      const protocol = storage.documentFolderProtocol();
+      const folder = await protocol.deleteProof(connection, storage, inventory);
+      await protocol.guardDelete(connection, folder, inventory);
+    } catch (error) {
+      if (error.pending) return { blocked: true, reasonCode: error.code };
+      throw error;
+    }
+  }
   return { blocked: false };
 };
 

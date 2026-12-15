@@ -7,7 +7,7 @@ const rows = async (c, sql, args = []) => (await c.execute(sql, args))[0];
 const decode = (value) => typeof value === 'string' ? JSON.parse(value) : value;
 const reportDigest = ({ approvalDigest, ...value }) => digest(JSON.stringify(value));
 
-const createResidualCleanup = ({ namespaces, coordination }) => {
+const createResidualCleanup = ({ namespaces, coordination, folderProtocol }) => {
   const repository = createRepository({ coordination });
   const evidence = async (c, operationId) => {
     const [op] = await rows(c, 'SELECT * FROM document_delete_operations WHERE id=?', [operationId]);
@@ -30,11 +30,17 @@ const createResidualCleanup = ({ namespaces, coordination }) => {
       const [attempt] = await rows(c, 'SELECT state FROM document_delete_attempts WHERE manifest_id=?', [entry.id]);
       if (attempt?.state !== 'SUCCEEDED') throw pending('STORAGE_NOT_TERMINAL');
     }
-    const targets = deriveFolderTargets(snapshot.inventory);
+    let proof;
+    if (folderProtocol) {
+      const entry = namespaces.find(n => sameNamespace(n.namespace, snapshot.inventory.manifest[0]?.namespace));
+      if (!entry) throw pending('NAMESPACE_MISMATCH');
+      proof = await folderProtocol.deleteProof(c, entry.storage, snapshot.inventory);
+    }
+    const targets = deriveFolderTargets(snapshot.inventory, proof);
     const fileRows = await rows(c, 'SELECT file_id,storage_key FROM stored_files');
     for (const target of targets) {
       const [project] = await rows(c, 'SELECT project_code FROM projects WHERE id=?', [op.project_id]);
-      if (project?.project_code !== target.prefix.split('/')[1]) throw pending('FOLDER_OWNERSHIP_AMBIGUOUS');
+      if (!proof && project?.project_code !== target.prefix.split('/')[1]) throw pending('FOLDER_OWNERSHIP_AMBIGUOUS');
       const live = await rows(c, 'SELECT id FROM engineering_documents WHERE project_id=? AND document_number=?',
         [op.project_id, op.document_number_snapshot]);
       const local = target.namespace.descriptor.provider === 'local';
@@ -116,34 +122,44 @@ const createResidualCleanup = ({ namespaces, coordination }) => {
         const [[claim]] = await c.execute('SELECT GET_LOCK(?,0) AS acquired', [lock]);
         if (Number(claim.acquired) !== 1) throw pending('DELETE_WORKER_BUSY');
         claimed = true;
-        await c.beginTransaction(); let { found } = await fenced();
-        const current = await inspect(item);
-        if (current.objects.length || (item.rootIdentity && (current.rootIdentity !== item.rootIdentity
-          || current.directories.some((d) => !item.observed.directories.some((old) => old.key === d.key && old.identity === d.identity))))) {
-          throw pending('FOLDER_EVIDENCE_CHANGED');
-        }
-        const saved = found.snapshot;
-        const folderKey = digest(JSON.stringify([item.namespace.id, item.prefix]));
-        const intent = { approvalDigest, state: 'RUNNING', prefix: item.prefix, proof: item.observed };
-        saved.residualFolderCleanup = { ...saved.residualFolderCleanup, [folderKey]: intent };
-        await c.execute("UPDATE document_delete_executions SET inventory=? WHERE operation_id=? AND phase='COMPLETED'", [JSON.stringify(saved), item.operationId]);
-        await c.commit();
-        await c.beginTransaction(); const next = await fenced(); found = next.found;
-        const entry = namespaces.find((n) => sameNamespace(n.namespace, item.namespace));
-        if (!entry) throw pending('NAMESPACE_MISMATCH');
-        await entry.storage.cleanupDocumentFolders(item);
-        const observed = await inspect(item);
-        if (observed.exists || observed.objects.length) throw pending('FOLDER_CLEANUP_INCOMPLETE');
-        found.snapshot.residualFolderCleanup = { ...found.snapshot.residualFolderCleanup, [folderKey]: { ...intent, state: 'CONFIRMED' } };
-        await c.execute("UPDATE document_delete_executions SET inventory=? WHERE operation_id=? AND phase='COMPLETED'", [JSON.stringify(found.snapshot), item.operationId]);
-        const identity = `residual-folders:${digest(JSON.stringify([item.operationId, item.namespace.id, item.prefix]))}`;
-        const prior = await rows(c, 'SELECT id FROM audit_trail WHERE identity_key=?', [identity]);
-        if (!prior.length) await c.execute(`INSERT INTO audit_trail (id,identity_key,project_id,actor_user_id,actor_name,department,official_role,
-          action,business_event,detail,resource_type,resource_id,reference,metadata,occurred_at)
-          VALUES (?,?,?,?,?,?,'Admin','Document Folder Cleanup','Residual Folder Cleanup','Verified empty directories removed.',
-          'Document',?,?,?,UTC_TIMESTAMP(3))`, [randomUUID(), identity, item.projectId, next.actor.id, next.actor.full_name,
-          next.actor.department_name_snapshot, item.documentId, item.documentNumber, JSON.stringify({ operationId: item.operationId, approvalDigest })]);
-        await c.commit(); results.push({ operationId: item.operationId, prefix: item.prefix, status: 'CLEAN' });
+        const cleanup = async folderClaim => {
+          await c.beginTransaction(); let { found } = await fenced();
+          if (folderProtocol) await folderProtocol.assertExclusive(c, item.prefix, item.namespace,
+            { ...item, residualOperationId: item.operationId }, new Set(), { recovery: true });
+          const current = await inspect(item);
+          if (current.objects.length || (item.rootIdentity && (current.rootIdentity !== item.rootIdentity
+            || current.directories.some((d) => !item.observed.directories.some((old) => old.key === d.key && old.identity === d.identity))))) {
+            throw pending('FOLDER_EVIDENCE_CHANGED');
+          }
+          const saved = found.snapshot;
+          const folderKey = digest(JSON.stringify([item.namespace.id, item.prefix]));
+          const intent = { approvalDigest, state: 'RUNNING', prefix: item.prefix, proof: item.observed };
+          saved.residualFolderCleanup = { ...saved.residualFolderCleanup, [folderKey]: intent };
+          await c.execute("UPDATE document_delete_executions SET inventory=? WHERE operation_id=? AND phase='COMPLETED'", [JSON.stringify(saved), item.operationId]);
+          await c.commit();
+          await c.beginTransaction(); const next = await fenced(); found = next.found;
+          const entry = namespaces.find((n) => sameNamespace(n.namespace, item.namespace));
+          if (!entry) throw pending('NAMESPACE_MISMATCH');
+          await folderClaim?.assertOwned();
+          await entry.storage.cleanupDocumentFolders(item);
+          const observed = await inspect(item);
+          if (observed.exists || observed.objects.length) throw pending('FOLDER_CLEANUP_INCOMPLETE');
+          found.snapshot.residualFolderCleanup = { ...found.snapshot.residualFolderCleanup, [folderKey]: { ...intent, state: 'CONFIRMED' } };
+          await c.execute("UPDATE document_delete_executions SET inventory=? WHERE operation_id=? AND phase='COMPLETED'", [JSON.stringify(found.snapshot), item.operationId]);
+          const identity = `residual-folders:${digest(JSON.stringify([item.operationId, item.namespace.id, item.prefix]))}`;
+          const prior = await rows(c, 'SELECT id FROM audit_trail WHERE identity_key=?', [identity]);
+          if (!prior.length) await c.execute(`INSERT INTO audit_trail (id,identity_key,project_id,actor_user_id,actor_name,department,official_role,
+            action,business_event,detail,resource_type,resource_id,reference,metadata,occurred_at)
+            VALUES (?,?,?,?,?,?,'Admin','Document Folder Cleanup','Residual Folder Cleanup','Verified empty directories removed.',
+            'Document',?,?,?,UTC_TIMESTAMP(3))`, [randomUUID(), identity, item.projectId, next.actor.id, next.actor.full_name,
+            next.actor.department_name_snapshot, item.documentId, item.documentNumber, JSON.stringify({ operationId: item.operationId, approvalDigest })]);
+          await c.commit(); results.push({ operationId: item.operationId, prefix: item.prefix, status: 'CLEAN' });
+        };
+        if (folderProtocol) {
+          const entry = namespaces.find(n => sameNamespace(n.namespace, item.namespace));
+          if (!entry) throw pending('NAMESPACE_MISMATCH');
+          await folderProtocol.withDestructiveFolder(c, entry.storage, item, cleanup);
+        } else await cleanup();
       } catch (error) { await c.rollback().catch(() => {}); error.completedFolders = results; throw error; }
       finally { if (claimed) await c.execute('SELECT RELEASE_LOCK(?)', [lock]).catch(() => {}); c.release(); }
     }

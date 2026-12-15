@@ -69,6 +69,7 @@ const fixture = ({ role = 'Team Process', failure = null } = {}) => {
     },
   };
   const storage = {
+    resolveDocumentWritePrefix: async () => 'projects/TEST/documents/PFD-1/',
     async captureNamespace() {
       return failure === 'namespace' && trace.includes('finalize')
         ? namespace({ ...ns.descriptor, inode: 'other-root' }) : ns;

@@ -226,7 +226,7 @@ const applyWorkflowTransition = async ({
     ? await fileAccessRepository.findActiveDocumentFile(document.id)
     : null;
   const revisionStorageMove = activeDocumentFile?.storedFile
-    ? (() => {
+    ? await (async () => {
         const physicalFileName = buildCanonicalPhysicalFileName({
           documentNumber: document.documentNumber,
           fileId: activeDocumentFile.storedFile.fileId,
@@ -235,6 +235,7 @@ const applyWorkflowTransition = async ({
           submittedAt: activeDocumentFile.storedFile.uploadedAt || new Date(),
         });
         const storageKey = buildRevisionStorageKey({
+          documentPrefix: await storageService.resolveDocumentWritePrefix({ projectId: document.projectId, documentId: document.id }),
           documentNumber: document.documentNumber,
           physicalFileName,
           projectCode: document.projectCode,

@@ -84,6 +84,7 @@ const uploadWorkflowAttachment = async ({ actorUserId, documentId, payload }) =>
     originalFileName: temporaryMetadata.originalFileName,
   });
   const storageKey = buildAttachmentStorageKey({
+    documentPrefix: await storageService.resolveDocumentWritePrefix({ projectId: documentFile.document.projectId, documentId }),
     documentNumber: documentFile.document.documentNumber,
     physicalFileName,
     projectCode: documentFile.document.projectCode,
@@ -135,7 +136,7 @@ const uploadWorkflowAttachment = async ({ actorUserId, documentId, payload }) =>
       await documentRepository.completeStoredFileProvenance(connection, fileId);
     });
   } catch (error) {
-    if (finalized) {
+    if (finalized && admission.current()?.dbOutcome === 'ROLLED_BACK') {
       await storageService.delete(storageKey).catch((cleanupError) => {
         logger.error('[ATTACHMENT] Compensating cleanup failed');
         logger.error(cleanupError.code || cleanupError.name || 'AttachmentCleanupError');

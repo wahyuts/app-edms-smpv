@@ -13,7 +13,8 @@ const loadDrivers = ({ root, send = async () => ({}) }) => {
   }
   sdk.S3Client = class { async send(command) { return send(command); } };
   const allowed = new Set(['storage/drivers/localStorage.driver.js','storage/drivers/r2Storage.driver.js',
-    'utils/storagePath.js','utils/storageNamespace.js','utils/documentFolder.js','validators/storage.validator.js','constants/storage.constants.js','storage/storage.errors.js']);
+    'utils/storagePath.js','utils/storageNamespace.js','utils/documentFolder.js','utils/documentFolderName.js',
+    'validators/storage.validator.js','constants/storage.constants.js','storage/storage.errors.js']);
   const load = (file) => {
     if (file === 'config/storage.js') return config;
     if (file === 'config/logger.js') return { error() {}, log() {} };
