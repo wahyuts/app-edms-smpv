@@ -63,6 +63,56 @@ test('Status lookup never resumes an unknown cleanup and exposes only safe publi
   assert.equal((await f.service.status(f.args)).status, 'UNKNOWN'); assert.equal(f.counts().resumed, 0);
   assert.doesNotMatch(JSON.stringify(result), /storageKey|namespace|password|stack|bucket/);
 });
+test('Enhanced status returns cancelled history without redirecting or issuing a fresh confirmation', async () => {
+  const old = { id: 'OLD', project_id: 'P', document_id: 'D', pending_metadata: JSON.stringify({
+    reservationRecovery: { state: 'CANCELLED_BEFORE_IO', operationId: 'OLD', confirmation: 'retired-ticket' } }) };
+  const current = { id: 'NEW', project_id: 'P', document_id: 'D', pending_metadata: null };
+  const pool = { execute: async (sql, args) => {
+    if (sql.startsWith('SELECT m.official_role')) return [[{ official_role: 'Admin' }]];
+    if (sql.startsWith('SELECT * FROM document_delete_operations')) return [[current]];
+    if (sql.startsWith('SELECT metadata FROM audit_trail')) {
+      assert.deepEqual(args, ['P', 'D', 'OLD']);
+      return [[{ metadata: { operation: old } }]];
+    }
+    assert.fail(sql);
+  } };
+  const api = createPermanentDeleteApi({ pool, coordination: {}, storage: { documentFolderProtocol() {} },
+    engine: { resume: () => assert.fail('GET may not resume') } });
+  const result = await api.status({ actorUserId: 1, activeProject: { id: 'P' }, projectId: 'P', documentId: 'D', operationId: 'OLD' });
+  assert.equal(result.reasonCode, 'DELETE_RESERVATION_CANCELLED');
+  assert.equal(result.operationId, 'OLD');
+  assert.equal(result.retryConfirmation, undefined);
+});
+
+test('Enhanced reservation handoff cannot run a replacement that committed before the request readback', async () => {
+  const { createHash } = require('node:crypto');
+  const requestKey = 'original-request';
+  const requestIdentity = createHash('sha256').update(requestKey).digest('hex');
+  let retired;
+  const pool = { execute: async (sql, args) => {
+    if (sql.startsWith('SELECT m.official_role')) return [[{ official_role: 'Admin' }]];
+    if (sql.startsWith('SELECT * FROM document_delete_operations')) return [retired ? [{ id: 'REPLACEMENT',
+      project_id: 'P', document_id: 'D', request_identity: 'OTHER', initiated_by_user_id: 1 }] : []];
+    if (sql.startsWith('SELECT metadata FROM audit_trail')) {
+      assert.equal(args[0], 'P');
+      return [retired ? [{ metadata: { operation: retired } }] : []];
+    }
+    if (sql.startsWith('SELECT id,project_id')) return [[{ id: 'D', project_id: 'P', document_number: 'PFD-1' }]];
+    assert.fail(sql);
+  } };
+  const api = createPermanentDeleteApi({ pool, storage: { documentFolderProtocol() {} }, coordination: {
+    reserve: async value => {
+      retired = { id: value.id, project_id: 'P', document_id: 'D', request_identity: requestIdentity,
+        pending_metadata: { reservationRecovery: { state: 'CANCELLED_BEFORE_IO', confirmation: 'retired-ticket' } } };
+      return { id: value.id };
+    },
+    evaluateQuiescence: async () => assert.fail('stale request must not touch replacement gate'),
+  }, engine: { resume: async () => assert.fail('stale request must not resume a replacement') } });
+  const result = await api.remove({ actorUserId: 1, activeProject: { id: 'P' }, projectId: 'P', documentId: 'D', requestKey });
+  assert.equal(result.operationId, retired.id);
+  assert.equal(result.reasonCode, 'DELETE_RESERVATION_CANCELLED');
+  assert.equal(result.retryConfirmation, undefined);
+});
 test('API controller sanitizes internal errors instead of exposing SQL/provider messages', async () => {
   let body; let code;
   const res = { status: (value) => { code = value; return res; }, json: (value) => { body = value; return res; } };

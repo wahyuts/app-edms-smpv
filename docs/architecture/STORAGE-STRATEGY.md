@@ -3013,6 +3013,16 @@ Rules:
 
 ## Permanent Delete & Folder Cleanup
 
+### Enhanced Option A: Batas Koordinasi Storage
+
+- Scope adapter: Windows Local Storage dan Cloudflare R2 (termasuk backend Linux dengan driver `r2`). Linux dengan driver `local` dan Railway Volume tidak termasuk; verifikasi native yang tidak didukung tetap fail-closed.
+- Online Development Reset tidak didukung pada environment Enhanced Option A. Owner wajib memastikan `ENABLE_DEVELOPMENT_RESET=false` pada konfigurasi efektif seluruh instance backend sebelum UAT atau deployment. Flag ini menolak request Reset di backend; menonaktifkan tombol di UI saja tidak cukup. Reset online dapat menghapus ledger dan histori retry di luar protokol lock folder.
+- Setiap environment Railway memakai bucket R2 terpisah. Seluruh backend yang menulis document storage pada satu bucket wajib memakai domain koordinasi MySQL yang sama dan protokol folder yang sama. Jangan menjalankan writer versi lama dan baru bersamaan ketika protokol baru diaktifkan.
+- Advisory lock hanya mengoordinasikan writer yang ikut protokol tersebut, bukan akses Dashboard, CLI, atau service eksternal. Operasi manual adalah maintenance: hentikan seluruh writer terkait dan buktikan tidak ada I/O aktif atau outcome yang belum terselesaikan sebelum menyentuh storage.
+- Folder dokumen baru mengubah setiap spasi ASCII menjadi satu `_`. Underscore asli ditandai dengan `~` dan daftar posisi underscore dari kiri; `20-DA-99_SHT 01` menjadi `20-DA-99_SHT_01~1`. Document Number dan format physical filename tidak berubah. File berikutnya mengikuti exact prefix existing yang dapat dibuktikan; tidak ada rename atau backfill objek.
+- Konflik prefix dan bukti writer/I/O yang belum terminal menolak operasi. Permanent Delete mengulang verifikasi di bawah folder lock sesudah gate tertutup dan writer quiescent; penghapusan tetap memakai manifest exact key. Initial Validation yang gagal tidak meninggalkan reservasi baru.
+- Hanya penolakan sebelum destructive I/O yang terbukti aman dapat membuka gate dengan generation baru. Retry memerlukan konfirmasi Admin baru; reservasi batal diarsipkan ke Audit Trail teknis dan diganti secara atomik dengan Operation ID baru. Polling dan request historis tidak memicu retry. Pembatalan versi lama memerlukan marker, Audit Trail, dan gate yang konsisten untuk menerbitkan konfirmasi baru; data lama tidak di-backfill.
+
 Permanent Delete menggunakan reservation, writer admission fencing, quiescence, manifest ownership, durable attempt tracking, dan finalization. Unknown storage outcome tetap unresolved; status `COMPLETED` tidak boleh disimpulkan hanya dari request awal atau hilangnya satu object.
 
 Rules:

@@ -1,3 +1,6 @@
+const { retiredDeleteIdentity, isCancelledDelete, pending } = require('../utils/storageNamespace');
+const parse = value => typeof value === 'string' ? JSON.parse(value) : value;
+
 const createRepository = ({ pool }) => {
   const one = async (sql, args) => (await pool.execute(sql, args))[0][0] || null;
   const authorize = (projectId, userId) => one(`SELECT m.official_role FROM project_memberships m
@@ -5,6 +8,36 @@ const createRepository = ({ pool }) => {
     WHERE m.project_id=? AND m.user_id=? AND m.status='Active' AND u.status='Active' AND p.status='Active'`, [projectId, userId]);
   const document = (documentId) => one('SELECT id,project_id,document_number FROM engineering_documents WHERE id=?', [documentId]);
   const operation = (projectId, documentId) => one('SELECT * FROM document_delete_operations WHERE project_id=? AND document_id=?', [projectId, documentId]);
+  const retryGate = (projectId, documentId) => one('SELECT gate_state,delete_operation_id,generation FROM document_admission_coordinators WHERE project_id=? AND document_id=?', [projectId, documentId]);
+  const cancellationAudit = (identity, project, doc) => one('SELECT metadata FROM audit_trail WHERE identity_key=? AND project_id=? AND resource_id=? AND action=?',
+    [identity, project, doc, 'Delete Reservation Cancelled']);
+  const archived = async (project, doc, { requestIdentity, operationId }) => {
+    const row = await one(`SELECT metadata FROM audit_trail WHERE project_id=? AND resource_id=?
+      AND business_event='Permanent Delete Technical History' AND ${requestIdentity
+        ? 'identity_key=?' : "JSON_UNQUOTE(JSON_EXTRACT(metadata,'$.operation.id'))=?"} LIMIT 1`,
+    [project, doc, requestIdentity ? retiredDeleteIdentity(project, doc, requestIdentity) : operationId]);
+    if (!row) return null;
+    const op = parse(row.metadata)?.operation;
+    if (!op || op.project_id !== project || op.document_id !== doc || !isCancelledDelete(op) ||
+        (requestIdentity ? op.request_identity !== requestIdentity : op.id !== operationId)) throw pending('DELETE_RETRY_HISTORY_UNVERIFIED');
+    return op;
+  };
+  const assertHistory = async (op) => {
+    const scope = { project: op.project_id, doc: op.document_id };
+    const seen = new Set();
+    while (parse(op.pending_metadata)?.retryHistoryIdentity) {
+      const identity = parse(op.pending_metadata).retryHistoryIdentity;
+      if (seen.has(identity) || seen.size >= 128) throw pending('DELETE_RETRY_HISTORY_UNVERIFIED');
+      seen.add(identity);
+      const row = await one(`SELECT metadata FROM audit_trail WHERE identity_key=? AND project_id=? AND resource_id=?
+        AND business_event='Permanent Delete Technical History'`, [identity, scope.project, scope.doc]);
+      const evidence = parse(row?.metadata);
+      if (!evidence?.operation || evidence.replacementOperationId !== op.id || evidence.operation.project_id !== scope.project ||
+          evidence.operation.document_id !== scope.doc || !isCancelledDelete(evidence.operation) ||
+          retiredDeleteIdentity(scope.project, scope.doc, evidence.operation.request_identity) !== identity) throw pending('DELETE_RETRY_HISTORY_UNVERIFIED');
+      op = evidence.operation;
+    }
+  };
   const state = async (op) => {
     const execution = await one('SELECT phase,pending_reason,completion_snapshot FROM document_delete_executions WHERE operation_id=?', [op.id]);
     const attempts = (await pool.execute(`SELECT a.state FROM document_delete_attempts a JOIN document_delete_file_manifest m ON m.id=a.manifest_id
@@ -62,7 +95,7 @@ const createRepository = ({ pool }) => {
       try { await connection.rollback(); } finally { connection.release(); }
     }
   };
-  return { authorize, document, operation, state, realtimeRecipients, unsettledWriters, historicalUnboundFiles, readOwnershipSnapshot };
+  return { authorize, document, operation, retryGate, cancellationAudit, archived, assertHistory, state, realtimeRecipients, unsettledWriters, historicalUnboundFiles, readOwnershipSnapshot };
 };
 
 module.exports = { createRepository };

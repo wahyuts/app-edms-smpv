@@ -119,7 +119,7 @@ const createRepository = ({ coordination, storage }) => {
       manifest: [...manifest.values()].sort((a, b) => JSON.stringify([a.namespace.id, a.key]).localeCompare(JSON.stringify([b.namespace.id, b.key]))) };
   };
 
-  const prepare = async (c, op) => {
+  const prepare = async (c, op, proof) => {
     const existing = await rows(c, 'SELECT * FROM document_delete_executions WHERE operation_id=?', [op.id]);
     if (existing[0]) return existing[0];
     const data = await inventory(c, op);
@@ -136,7 +136,7 @@ const createRepository = ({ coordination, storage }) => {
       [record.id, op.id, file.fileIds[0], record.provider, file.key, digest(file.key), record.evidence]);
       manifest.push(record);
     }
-    const folderCleanup = await require('../services/documentFolderCleanup.service').createFolderPlan(data, storage);
+    const folderCleanup = await require('../services/documentFolderCleanup.service').createFolderPlan(data, storage, proof);
     const snapshot = JSON.stringify({ inventory: data, actor, folderCleanup });
     const hash = digest(JSON.stringify(manifest.sort((a, b) => a.id.localeCompare(b.id))));
     await c.execute(`INSERT INTO document_delete_executions
@@ -155,6 +155,46 @@ const createRepository = ({ coordination, storage }) => {
         || entry.file_reference !== evidence.fileIds[0]) throw pending('MANIFEST_CHANGED');
     }
     return manifest;
+  };
+
+  const cancelBeforeIo = async (c, op, reason) => {
+    const current = await lockOperation(c, op.id);
+    const gate = await coordination.lockGate(c, { projectId: op.project_id, documentId: op.document_id });
+    const metadata = parse(current.pending_metadata || '{}');
+    if (isCancelledDelete(current) || gate.delete_operation_id !== op.id || gate.gate_state !== 'CLOSED' ||
+        !Array.isArray(metadata.pendingWriters) || metadata.pendingWriters.length ||
+        !Array.isArray(metadata.pendingIo) || metadata.pendingIo.length) throw pending('RECOVERY_NOT_QUIESCENT');
+    if ((await rows(c, 'SELECT operation_id FROM document_delete_executions WHERE operation_id=?', [op.id])).length ||
+        (await rows(c, 'SELECT id FROM document_delete_file_manifest WHERE delete_operation_id=?', [op.id])).length) {
+      throw pending('RECOVERY_SIDE_EFFECT_EVIDENCE_EXISTS');
+    }
+    const [document] = await rows(c, 'SELECT id,project_id,document_number FROM engineering_documents WHERE id=? AND project_id=? FOR UPDATE',
+      [op.document_id, op.project_id]);
+    if (document?.id !== op.document_id || document.project_id !== op.project_id || document.document_number !== op.document_number_snapshot) {
+      throw pending('RECOVERY_TARGET_CHANGED');
+    }
+    const [actor] = await rows(c, `SELECT u.full_name,u.department_name_snapshot FROM users u JOIN project_memberships m
+      ON m.user_id=u.id AND m.project_id=? JOIN projects p ON p.id=m.project_id
+      WHERE u.id=? AND u.status='Active' AND m.status='Active' AND m.official_role='Admin' AND p.status='Active' FOR UPDATE`,
+    [op.project_id, op.initiated_by_user_id]);
+    if (!actor?.full_name) throw pending('RECOVERY_ADMIN_REQUIRED');
+    const marker = { state: 'CANCELLED_BEFORE_IO', operationId: op.id, generation: String(gate.generation),
+      reopenedGeneration: (BigInt(gate.generation) + 1n).toString(), reason, confirmation: randomUUID(),
+      cancelledAt: new Date().toISOString() };
+    const [saved] = await c.execute(`UPDATE document_delete_operations SET pending_metadata=?,updated_at=UTC_TIMESTAMP(3)
+      WHERE id=? AND project_id=? AND document_id=? AND status='QUIESCENCE_CONFIRMED'`,
+    [JSON.stringify({ ...metadata, reservationRecovery: marker }), op.id, op.project_id, op.document_id]);
+    const [opened] = await c.execute(`UPDATE document_admission_coordinators SET gate_state='OPEN',delete_operation_id=NULL,
+      generation=generation+1,updated_at=UTC_TIMESTAMP(3) WHERE project_id=? AND document_id=? AND gate_state='CLOSED'
+      AND delete_operation_id=? AND generation=?`, [op.project_id, op.document_id, op.id, marker.generation]);
+    if (saved.affectedRows !== 1 || opened.affectedRows !== 1) throw pending('RECOVERY_GATE_CHANGED');
+    const { confirmation, ...auditMarker } = marker;
+    const [audit] = await c.execute(`INSERT INTO audit_trail (id,identity_key,project_id,actor_user_id,actor_name,department,official_role,
+      action,business_event,detail,resource_type,resource_id,reference,metadata,occurred_at)
+      VALUES (?,?,?,?,?,?,'Admin','Delete Reservation Cancelled','Permanent Delete','Reservation cancelled before destructive IO.',
+      'Document',?,?,?,UTC_TIMESTAMP(3))`, [randomUUID(), `reservation-recovery:${digest(op.id)}`, op.project_id, op.initiated_by_user_id,
+      actor.full_name, actor.department_name_snapshot, op.document_id, op.document_number_snapshot, JSON.stringify(auditMarker)]);
+    if (audit.affectedRows !== 1) throw pending('RECOVERY_AUDIT_CHANGED');
   };
 
   const finalize = async (c, op, execution, manifest) => {
@@ -192,7 +232,7 @@ const createRepository = ({ coordination, storage }) => {
     [JSON.stringify({ operationId: op.id, projectId: op.project_id, documentId: op.document_id,
       documentNumber: op.document_number_snapshot, initiatingAdmin: original.actor, reason: op.reason, notificationDelivery }), op.id]);
   };
-  return { lockOperation, inventory, prepare, readManifest, finalize };
+  return { lockOperation, inventory, prepare, readManifest, finalize, cancelBeforeIo };
 };
 
 module.exports = { createRepository };

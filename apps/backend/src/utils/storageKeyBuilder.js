@@ -1,6 +1,9 @@
 const path = require('node:path');
 const { STORAGE_DIRECTORIES } = require('../constants/storage.constants');
 const { sanitizeFileName } = require('./fileName');
+const { buildDocumentFolderSegment } = require('./documentFolderName');
+const { validateDocumentPrefix } = require('./documentFolder');
+const { validateStorageKey } = require('../validators/storage.validator');
 
 const toStorageSafeSegment = (value) => {
   const sanitized = sanitizeFileName(String(value || ''))
@@ -10,6 +13,22 @@ const toStorageSafeSegment = (value) => {
     .replace(/^_+|_+$/g, '');
 
   return sanitized || 'file';
+};
+
+const buildNewDocumentPrefix = ({ projectCode, documentNumber }) => {
+  const prefix = [STORAGE_DIRECTORIES.PROJECTS, toStorageSafeSegment(projectCode), STORAGE_DIRECTORIES.DOCUMENTS,
+    buildDocumentFolderSegment(documentNumber)].join('/') + '/';
+  try { validateDocumentPrefix(prefix); }
+  catch { throw Object.assign(new Error('Lokasi penyimpanan project tidak valid.'), { code: 'DOCUMENT_STORAGE_KEY_INVALID', statusCode: 422 }); }
+  return prefix;
+};
+
+const scopedKey = (prefix, ...parts) => {
+  const key = `${validateDocumentPrefix(prefix)}/${parts.join('/')}`;
+  if (key.length > 255 || validateStorageKey(key) !== key || parts.some(part => /[\\/]/.test(part))) {
+    throw Object.assign(new Error('Lokasi penyimpanan dokumen tidak valid.'), { code: 'DOCUMENT_STORAGE_KEY_INVALID', statusCode: 422 });
+  }
+  return key;
 };
 
 const formatSubmitDate = (date = new Date()) => {
@@ -50,11 +69,14 @@ const buildCanonicalPhysicalFileName = ({
 };
 
 const buildRevisionStorageKey = ({
+  documentPrefix,
   documentNumber,
   physicalFileName,
   projectCode,
   revisionLabel,
 }) => {
+  if (documentPrefix !== undefined) return scopedKey(documentPrefix, STORAGE_DIRECTORIES.REVISIONS,
+    toStorageSafeSegment(revisionLabel), physicalFileName);
   return [
     STORAGE_DIRECTORIES.PROJECTS,
     toStorageSafeSegment(projectCode),
@@ -82,11 +104,14 @@ const buildAttachmentPhysicalFileName = ({ attachmentId, originalFileName }) => 
 };
 
 const buildAttachmentStorageKey = ({
+  documentPrefix,
   documentNumber,
   physicalFileName,
   projectCode,
   workflowStatus,
 }) => {
+  if (documentPrefix !== undefined) return scopedKey(documentPrefix, STORAGE_DIRECTORIES.ATTACHMENTS,
+    getAttachmentDirectoryForWorkflowStatus(workflowStatus), physicalFileName);
   return [
     STORAGE_DIRECTORIES.PROJECTS,
     toStorageSafeSegment(projectCode),
@@ -102,6 +127,7 @@ module.exports = {
   buildAttachmentPhysicalFileName,
   buildAttachmentStorageKey,
   buildCanonicalPhysicalFileName,
+  buildNewDocumentPrefix,
   buildRevisionStorageKey,
   formatSubmitDate,
   getAttachmentDirectoryForWorkflowStatus,

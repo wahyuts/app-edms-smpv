@@ -253,6 +253,7 @@ const saveDocumentRevision = async ({ activeProject, actorOfficialRole, actorUse
           submittedAt,
         });
         storageKey = buildRevisionStorageKey({
+          documentPrefix: await storageService.resolveDocumentWritePrefix({ projectId: document.projectId, documentId }),
           documentNumber: document.documentNumber,
           physicalFileName,
           projectCode: document.projectCode,
@@ -386,7 +387,7 @@ const saveDocumentRevision = async ({ activeProject, actorOfficialRole, actorUse
       }
     });
   } catch (error) {
-    if (finalized) {
+    if (finalized && admission.current()?.dbOutcome === 'ROLLED_BACK') {
       await storageService.delete(storageKey).catch(() => {});
     }
     if (!finalized && temporaryMetadata && error?.code === 'REVISION_CONFLICT') {

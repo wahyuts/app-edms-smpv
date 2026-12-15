@@ -127,6 +127,7 @@ const processApproval = async ({
       originalFileName: temporaryMetadata.originalFileName,
     });
     const storageKey = buildAttachmentStorageKey({
+      documentPrefix: await storageService.resolveDocumentWritePrefix({ projectId: document.projectId, documentId }),
       documentNumber: document.documentNumber,
       physicalFileName,
       projectCode: document.projectCode,

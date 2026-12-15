@@ -2,11 +2,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
 const test = require('node:test');
 
-// Pre-fix reproduction: passing assertions document unsafe existing behavior,
-// not the acceptance criteria for a future commit-aware compensation fix.
+// Regression: finalized bytes survive an unknown business COMMIT outcome.
 const sourceRoot = path.resolve(__dirname, '../../src');
 const sourceFiles = new Set([
   'repositories/document.repository.js',
@@ -19,6 +18,8 @@ const sourceFiles = new Set([
   'utils/storageKeyBuilder.js',
   'utils/storageMetadataCapacity.js',
   'utils/fileName.js',
+  'utils/documentFolder.js', 'utils/documentFolderName.js', 'utils/storageNamespace.js', 'validators/storage.validator.js',
+  'utils/revisionHistoryStage.js',
 ]);
 
 // Evaluate unchanged CommonJS source, but never delegate imports to runtime require.
@@ -29,7 +30,7 @@ const isolatedLoader = (mocks) => {
   const imports = [];
   const builtins = new Map([
     ['node:path', path],
-    ['node:crypto', Object.freeze({ randomUUID })],
+    ['node:crypto', Object.freeze({ randomUUID, createHash })],
   ]);
   const load = (relativeFile) => {
     if (mocks.has(relativeFile)) return mocks.get(relativeFile);
@@ -57,10 +58,10 @@ const isolatedLoader = (mocks) => {
 const scenarios = [
   { id: 'A', name: 'normal commit', commit: 'success' },
   { id: 'B', name: 'pre-commit write failure', writeFailure: true },
-  { id: 'C', name: 'REPRODUCED: commit applied then ACK lost', commit: 'ackLost' },
+  { id: 'C', name: 'commit applied then ACK lost', commit: 'ackLost' },
   { id: 'D', name: 'commit rejected before application', commit: 'notApplied' },
   { id: 'E1', name: 'pre-commit failure and rollback failure', writeFailure: true, rollbackFailure: true },
-  { id: 'E2', name: 'REPRODUCED: ACK lost and rollback failure', commit: 'ackLost', rollbackFailure: true },
+  { id: 'E2', name: 'ACK lost and rollback failure', commit: 'ackLost', rollbackFailure: true },
   { id: 'F1', name: 'post-commit reload failure', commit: 'success', postFailure: 'reload' },
   { id: 'F2', name: 'post-commit SLA side-effect failure', commit: 'success', postFailure: 'sla' },
 ];
@@ -68,19 +69,20 @@ const paths = ['initial', 'revision', 'admin-review', 'admin-comment'];
 
 const createFixture = (kind, scenario) => {
   const trace = [];
+  const writer = { dbOutcome: 'NOT_STARTED' };
   const errors = {
     write: Object.assign(new Error('Injected pre-commit write failure'), { code: 'TEST_WRITE' }),
     commit: Object.assign(new Error('Injected COMMIT failure'), { code: 'TEST_COMMIT' }),
     rollback: Object.assign(new Error('Injected ROLLBACK failure'), { code: 'TEST_ROLLBACK' }),
     post: Object.assign(new Error('Injected post-commit failure'), { code: 'TEST_POST' }),
   };
-  const oldKey = 'projects/TEST/documents/TEST/revisions/IFR-Submitted/old.pdf';
+  const oldKey = scenario.legacy?.key || 'projects/TEST/documents/TEST/revisions/IFR-Submitted/old.pdf';
   const tempKey = 'temporary/TEST-TEMP/input.pdf';
   const originalDocument = {
     id: 'DOC-TEST', projectId: 'PROJECT-TEST', projectCode: 'TEST', documentNumber: 'PFD-TEST',
     drawing: 'PFD', documentTypeId: 'TYPE-TEST', area: 'TEST', description: 'Before',
     daysUntilValidation: 5, lifecycle: 'Active',
-    status: kind === 'admin-review' ? 'Process Review' : 'Process Comment',
+    status: kind === 'admin-review' ? 'Process Review' : (scenario.legacy?.status || 'Process Comment'),
     revision: 'IFR-Submitted', activeFileId: 'FILE-OLD', activeRevisionId: 'REV-OLD',
     currentAssigneeUserId: 'USER-ASSIGNEE', responsibleRole: 'Document Owner',
   };
@@ -162,7 +164,8 @@ const createFixture = (kind, scenario) => {
     ['services/documentAdmission.service.js', {
       documentWriter: (handler) => handler,
       runWriter: (scope, callback) => callback(),
-      guardTransaction: async () => {}, noteDbOutcome() {}, assertReadable: async () => {},
+      guardTransaction: async () => {}, noteDbOutcome(outcome) { writer.dbOutcome = outcome; },
+      current: () => writer, assertReadable: async () => {},
       withContinuation: (callback) => callback(),
     }],
     ['config/database.js', { pool }],
@@ -172,16 +175,20 @@ const createFixture = (kind, scenario) => {
     }],
     ['repositories/projectMembership.repository.js', {
       async findActiveMembershipByProjectAndUser() {
-        return { officialRole: kind.startsWith('admin') ? 'Admin' : 'Document Owner', userId: 'USER-TEST' };
+        return { officialRole: kind.startsWith('admin') ? 'Admin' : 'Document Owner', userId: 'USER-TEST', userName: 'Synthetic Test User' };
       },
       async findActiveMembershipByProjectAndOfficialRole() { return { userId: 'USER-NEXT' }; },
     }],
     ['services/storage.service.js', {
+      async resolveDocumentWritePrefix(scope) {
+        return scenario.legacy ? scenario.legacy.ownership.prefixFor(scope) : 'projects/TEST/documents/PFD-TEST/';
+      },
       async finalize(source, target) {
         trace.push('FINALIZE temporary -> permanent');
         assert.equal(source, tempKey);
         assert.ok(objects.has(source));
         assert.ok(!objects.has(target));
+        if (scenario.legacy) await scenario.legacy.finalize(source, target);
         targetKey = target;
         objects.add(target);
         objects.delete(source);
@@ -208,6 +215,7 @@ const createFixture = (kind, scenario) => {
     ['services/workflowEngine.service.js', {
       async resolveCurrentAssigneeForStatus() { return { userId: 'USER-NEXT' }; },
       getResponsibleRoleForStatus() { return 'Team Process'; },
+      getRevisionForTargetStatus({ currentRevision }) { return currentRevision; },
     }],
     ['services/notification.service.js', {
       NOTIFICATION_EVENT_TYPE: { DOCUMENT_UPLOADED: 'Document Uploaded', REVISION_UPLOADED: 'Revision Uploaded' },
@@ -234,6 +242,19 @@ const createFixture = (kind, scenario) => {
     },
     async lockDocumentForEdit(currentConnection) {
       return stage(currentConnection, 'LOCK document', (state) => structuredClone(state.document));
+    },
+    async lockApprovalBRevisionEvidence(currentConnection) {
+      return stage(currentConnection, 'LOCK Approval B evidence', ({ document: d }) => ({
+        revision: { id: d.activeRevisionId, project_id: d.projectId, document_id: d.id, file_id: d.activeFileId,
+          revision_label: d.revision, is_active: 1, file_is_active: 1, file_project_id: d.projectId, file_document_id: d.id },
+        decisions: [{ revision_id: d.activeRevisionId, workflow_action: 'Approval B', created_by_user_id: 41,
+          created_by_official_role_snapshot: 'Team Process', decision_time: '2026-01-01 00:00:00.000000' }],
+        history: [{ activity: 'Approval B', workflow_event: 'Approval B Completed', created_by_user_id: 41,
+          revision_label: d.revision, workflow_status: d.status, history_time: '2026-01-01 00:00:00.000000' }],
+      }));
+    },
+    async insertWorkflowComment(currentConnection) {
+      stage(currentConnection, 'INSERT response comment', () => {});
     },
     async insertDocument(currentConnection, value) {
       stage(currentConnection, 'INSERT document', (state) => {
@@ -301,6 +322,79 @@ const createFixture = (kind, scenario) => {
   };
 };
 
+test('Upload Revision after Approval B/C keeps restored Windows files in their exact legacy folder',
+  { skip: process.platform !== 'win32' }, async t => {
+    const io = fs.promises;
+    const { operate, operateTree } = require('../../src/storage/windowsExactFile');
+    const { namespace } = require('../../src/utils/storageNamespace');
+    const { createOwnership } = require('../../src/services/documentFolderOwnership.service');
+    for (const status of ['Process Comment', 'Process Reject']) {
+      const parent = path.resolve(__dirname, '../../../../tmp');
+      const root = await io.mkdtemp(path.join(parent, 'edms-legacy-upload-'));
+      t.after(async () => {
+        assert.equal(path.dirname(path.resolve(root)), parent);
+        assert.match(path.basename(root), /^edms-legacy-upload-/);
+        await io.rm(root, { recursive: true, force: true });
+      });
+      const storageRoot = path.join(root, 'storage');
+      const prefix = 'projects/TEST/documents/PFD_TEST/';
+      const key = `${prefix}revisions/IFR-Submitted/old.pdf`;
+      const captureNamespace = async () => {
+        const real = await io.realpath(storageRoot);
+        const stat = await io.stat(real);
+        return namespace({ version: 1, provider: 'local', root: real, device: String(stat.dev),
+          inode: String(stat.ino), birthtime: stat.birthtimeMs });
+      };
+      const put = async (key, contents) => {
+        const file = path.join(storageRoot, key);
+        await io.mkdir(path.dirname(file), { recursive: true });
+        await io.writeFile(file, contents);
+      };
+      await put(key, 'old restored file');
+      const historical = await captureNamespace();
+      await io.rename(storageRoot, path.join(root, 'old-storage'));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      await put(key, 'old restored file');
+      await put('temporary/TEST-TEMP/input.pdf', 'new revision');
+      const old = { file_id: 'FILE-OLD', project_id: 'PROJECT-TEST', document_id: 'DOC-TEST', storage_key: key,
+        relative_path: key, file_size: 17, checksum: createHash('sha256').update('old restored file').digest('hex'),
+        namespace_id: historical.id, descriptor: historical.encoded, storage_key_snapshot: key };
+      const trace = [];
+      const db = { release() {}, destroy() { assert.fail('lock lost'); }, async execute(sql) {
+        if (sql.includes('GET_LOCK')) { trace.push('lock'); return [[{ acquired: 1 }]]; }
+        if (sql.includes('IS_USED_LOCK')) return [[{ owned: 1 }]];
+        if (sql.includes('RELEASE_LOCK')) { trace.push('release'); return [[{ released: 1 }]]; }
+        if (sql.startsWith('SELECT d.active_file_id')) return [[{ active_file_id: old.file_id, project_code: 'TEST' }]];
+        if (sql.startsWith('SELECT project_id,document_id,file_id,storage_path')) return [[{ ...old, storage_path_legacy: key }]];
+        if (sql.startsWith('SELECT f.*')) return [[old]];
+        if (sql.startsWith('SELECT EXISTS')) return [[{ foreign_reference: 0 }]];
+        if (sql.startsWith('SELECT CONVERT(file_id')) return [[{ ...old, storage_reference: key }]];
+        if (/^SELECT (project_id,document_id,file_id|source_key|w\.id|o\.project_id|e\.operation_id)/.test(sql)) return [[]];
+        assert.fail(sql);
+      } };
+      const ownership = createOwnership({ execute: db.execute, getConnection: async () => db }, {
+        captureNamespace, inspectOwnedExact: key => operate(storageRoot, key),
+        inspectDocumentFolders: folder => operateTree(storageRoot, folder.slice(0, -1)),
+      });
+      const scope = { projectId: old.project_id, documentId: old.document_id, id: 'writer-fixture', dbOutcome: 'IN_PROGRESS' };
+      const f = createFixture('revision', { commit: 'success', legacy: { status, key, ownership,
+        finalize: (source, target) => ownership.withWrite(scope, source, target, async claim => {
+          await claim.assertOwned();
+          const destination = path.join(storageRoot, target);
+          await io.mkdir(path.dirname(destination), { recursive: true });
+          await io.rename(path.join(storageRoot, source), destination);
+          trace.push('io');
+        }, 'FINALIZE'),
+      } });
+      await f.invoke();
+      assert.equal(f.applied, true);
+      assert.ok(f.targetKey.startsWith(prefix));
+      assert.equal(await io.readFile(path.join(storageRoot, key), 'utf8'), 'old restored file');
+      assert.equal(await io.readFile(path.join(storageRoot, f.targetKey), 'utf8'), 'new revision');
+      assert.deepEqual(trace, ['lock', 'io', 'release']);
+    }
+  });
+
 for (const kind of paths) {
   for (const scenario of scenarios) {
     test(`BASELINE ${kind} ${scenario.id}: ${scenario.name}`, async (t) => {
@@ -311,7 +405,7 @@ for (const kind of paths) {
       const commitCalled = !scenario.writeFailure;
       const committed = commitCalled && scenario.commit !== 'notApplied';
       const transactionError = scenario.writeFailure || scenario.commit !== 'success';
-      const deletionExpected = transactionError && !scenario.writeFailure;
+      const deletionExpected = false; // No simulated COMMIT error proves rollback.
       const expectedError = scenario.rollbackFailure ? f.errors.rollback
         : scenario.writeFailure ? f.errors.write
           : scenario.commit !== 'success' ? f.errors.commit
@@ -342,7 +436,7 @@ for (const kind of paths) {
       } else {
         assert.deepEqual(f.committed, f.before, 'Committed DB must remain at original baseline');
         assert.equal(Boolean(f.staged), Boolean(scenario.rollbackFailure));
-        if (f.targetKey) assert.equal(f.objects.has(f.targetKey), false);
+        if (f.targetKey) assert.equal(f.objects.has(f.targetKey), scenario.commit === 'notApplied');
       }
       if (scenario.writeFailure) {
         assert.equal(f.targetKey, undefined, 'This injection precedes storage finalization');
@@ -378,8 +472,8 @@ for (const kind of paths) {
       if (scenario.commit === 'ackLost') {
         assert.ok(f.trace.indexOf('COMMIT applied') < f.trace.indexOf('COMMIT ACK lost'));
         assert.ok(f.trace.indexOf('COMMIT ACK lost') < f.trace.indexOf('ROLLBACK attempted'));
-        assert.equal(f.objects.has(f.targetKey), false);
-        t.diagnostic(`REPRODUCED ${kind}: DB_COMMITTED=true REFERENCED=true DELETE_ATTEMPTED=true OBJECT_REMOVED=true`);
+        assert.equal(f.objects.has(f.targetKey), true);
+        t.diagnostic(`${kind}: committed reference survives lost COMMIT acknowledgement`);
         t.diagnostic(f.trace.join(' -> '));
       }
       if (scenario.id === 'D') {

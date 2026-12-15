@@ -1,10 +1,10 @@
 const { deriveFolderTargets } = require('../utils/documentFolder');
 const { digest, pending } = require('../utils/storageNamespace');
 
-const createFolderPlan = async (inventory, storage) => {
+const createFolderPlan = async (inventory, storage, proof) => {
   if (typeof storage?.inspectDocumentFolders !== 'function') throw pending('FOLDER_INSPECTOR_UNAVAILABLE');
   const plans = [];
-  for (const target of deriveFolderTargets(inventory)) {
+  for (const target of deriveFolderTargets(inventory, proof)) {
     const observed = await storage.inspectDocumentFolders(target.prefix, target.namespace);
     if (target.namespace.descriptor.provider === 'local' && (!target.rootIdentity || observed.rootIdentity !== target.rootIdentity)) {
       throw pending('FOLDER_ROOT_IDENTITY_MISMATCH');
