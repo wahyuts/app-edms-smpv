@@ -4,6 +4,7 @@ import { FileService } from "./file.service";
 
 const FILE_NAME_TOO_LONG_MESSAGE =
   "Nama file terlalu panjang untuk diproses. Silakan gunakan nama file yang lebih pendek.";
+const APPROVAL_REQUEST_TIMEOUT_MS = 120_000;
 
 const formatFileSize = (fileSize) => {
   const numericSize = Number(fileSize);
@@ -439,7 +440,7 @@ const approveDocument = async (documentId, { expectedState, comment = "", attach
       expectedActiveRevisionId: expectedState?.activeRevisionId,
       expectedCurrentAssigneeUserId: expectedState?.currentAssigneeUserId,
       expectedWorkflowStatus: expectedState?.workflowStatus,
-    }));
+    }, { timeout: APPROVAL_REQUEST_TIMEOUT_MS }));
   } catch (error) {
     throwDocumentApiError(error, "Approval A gagal diproses.");
   }
@@ -462,6 +463,7 @@ const submitApprovalWithComment = async (documentId, {
         expectedWorkflowStatus: expectedState?.workflowStatus,
         temporaryFileId: temporaryUpload?.temporaryFileId,
       },
+      { timeout: APPROVAL_REQUEST_TIMEOUT_MS },
     ));
   } catch (error) {
     throwDocumentApiError(error, "Approval B gagal diproses.");
@@ -485,6 +487,7 @@ const rejectDocument = async (documentId, {
         expectedWorkflowStatus: expectedState?.workflowStatus,
         temporaryFileId: temporaryUpload?.temporaryFileId,
       },
+      { timeout: APPROVAL_REQUEST_TIMEOUT_MS },
     ));
   } catch (error) {
     throwDocumentApiError(error, "Approval C gagal diproses.");
