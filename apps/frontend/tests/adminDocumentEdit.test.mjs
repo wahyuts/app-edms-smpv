@@ -64,6 +64,9 @@ const createModalHarness = async (overrides = {}) => {
     submissions, warnings,
     render() { index = 0; return module.EditDocumentModal(props); },
     renderCreate() { index = 0; return module.CreateDocumentModal({ ...props, drawing: 'PFD' }); },
+    renderApproval(isSubmitting) {
+      return module.ApprovalConfirmationModal({ documentItem: props.documentItem, isSubmitting, onConfirm() {}, onCancel() {} });
+    },
     renderView(documentItem, documentFile = {}) {
       return module.ViewDocumentModal({ documentItem, documentFile, onClose() {}, onDownload() {} });
     },
@@ -76,6 +79,17 @@ const nodes = (node) => !node ? [] : Array.isArray(node) ? node.flatMap(nodes)
   : typeof node === 'object' ? [node, ...nodes(node.props?.children)] : [];
 const uploadField = (tree) => nodes(tree).find((node) => typeof node.props?.onFileChange === 'function');
 const submit = (tree) => tree.props.footer.props.children[1].props.onClick();
+
+test('Approval confirmation keeps the existing loading label and blocks confirm and close while submitting', async () => {
+  const h = await createModalHarness();
+  const ready = h.renderApproval(false);
+  const waiting = h.renderApproval(true);
+  assert.equal(ready.props.isCloseDisabled, false);
+  assert.deepEqual(ready.props.footer.props.children.map(button => button.props.disabled), [false, false]);
+  assert.equal(waiting.props.isCloseDisabled, true);
+  assert.deepEqual(waiting.props.footer.props.children.map(button => button.props.disabled), [true, true]);
+  assert.ok(nodes(waiting.props.footer).some(node => [node.props.children].flat().includes('Confirming...')));
+});
 
 const getUploadedDateField = (tree) => nodes(tree).find((node) =>
   node.type === 'div' && node.props?.children?.[0]?.props?.children === 'DATE UPLOADED');
